@@ -154,7 +154,19 @@ class VoipCallEnqueueHelper @Inject constructor(
         val appLabel    = if (sourceApp == "com.whatsapp.w4b") "WhatsApp Business" else "WhatsApp"
         val fileUriStr  = Uri.fromFile(file).toString()
 
-        // ── 7. Persist CallEntity ────────────────────────────────────────────
+        // ── 7. Probe actual audio duration & persist CallEntity ───────────────
+        val actualAudioDurationSec = runCatching {
+            val mmr = android.media.MediaMetadataRetriever()
+            try {
+                mmr.setDataSource(file.absolutePath)
+                val ms = mmr.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                (ms / 1000L).toInt()
+            } finally {
+                runCatching { mmr.release() }
+            }
+        }.getOrNull()?.takeIf { it > 0 }
+        val finalDurationSec = actualAudioDurationSec ?: durationSec.coerceAtLeast(1)
+
         val callEntity = CallEntity(
             id                    = clientCallId,
             clientCallId          = clientCallId,
@@ -162,7 +174,7 @@ class VoipCallEnqueueHelper @Inject constructor(
             rawNumber             = trimmedCaller,
             callType              = callType,
             startTimeEpochMs      = startTimeMs,
-            durationSeconds       = durationSec.coerceAtLeast(1).toLong(),
+            durationSeconds       = finalDurationSec.toLong(),
             isLeadCall            = matchedLead != null,
             leadId                = matchedLead?.id,
             syncStatus            = syncStatus,

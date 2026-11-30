@@ -1,13 +1,19 @@
 package com.leads365.apk.calls
 
 import android.Manifest
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.provider.Settings
 import android.text.TextUtils
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -23,6 +29,11 @@ object WhatsAppAccessibilityHelper {
     private const val PREFS_NAME = "com.leads365.apk.preferences"
     private const val KEY_WHATSAPP_A11Y_EVER_ENABLED = "pref_whatsapp_a11y_ever_enabled"
     private const val KEY_WHATSAPP_DIAG_LOG = "pref_whatsapp_diag_log"
+    private const val KEY_WHATSAPP_A11Y_ALERT_LAST_MS = "pref_whatsapp_a11y_alert_last_ms"
+    private const val CHANNEL_ID_VOIP_ALERTS = "leads365_voip_alerts"
+    private const val NOTIFICATION_ID_A11Y_PAUSED = 9402
+    private const val REQUEST_CODE_A11Y_ALERT = 9402
+    private const val A11Y_ALERT_COOLDOWN_MS = 6L * 60L * 60L * 1000L
     private const val MAX_DIAG_EVENTS = 12
     private val diagLock = Any()
 
@@ -125,6 +136,70 @@ object WhatsAppAccessibilityHelper {
                 .edit()
                 .putBoolean(KEY_WHATSAPP_A11Y_EVER_ENABLED, true)
                 .apply()
+        } catch (_: Throwable) {
+        }
+    }
+
+    /**
+     * Alerts the user (rate-limited to once per 6 hours) when WhatsApp Call Assistant
+     * was previously enabled but is currently turned off in Android Accessibility Settings.
+     */
+    fun notifyIfAccessibilityDisabled(context: Context) {
+        try {
+            if (!wasWhatsAppPreviouslyEnabled(context) || isWhatsAppAccessibilityEnabled(context)) {
+                return
+            }
+
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val now = System.currentTimeMillis()
+            val lastAlertMs = prefs.getLong(KEY_WHATSAPP_A11Y_ALERT_LAST_MS, 0L)
+            if (now - lastAlertMs < A11Y_ALERT_COOLDOWN_MS) {
+                return
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                return
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                val channel = NotificationChannel(
+                    CHANNEL_ID_VOIP_ALERTS,
+                    "WhatsApp Call Assistant Alerts",
+                    NotificationManager.IMPORTANCE_HIGH
+                ).apply {
+                    description = "Alerts when WhatsApp Call Assistant needs re-enabling"
+                }
+                manager?.createNotificationChannel(channel)
+            }
+
+            val settingsIntent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            val pendingIntent = PendingIntent.getActivity(
+                context,
+                REQUEST_CODE_A11Y_ALERT,
+                settingsIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
+            val message = "Tap to re-enable WhatsApp call recording so incoming leads are not missed."
+            val notification = NotificationCompat.Builder(context, CHANNEL_ID_VOIP_ALERTS)
+                .setSmallIcon(android.R.drawable.ic_dialog_alert)
+                .setContentTitle("WhatsApp Call Assistant Paused")
+                .setContentText(message)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(message))
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setAutoCancel(true)
+                .setContentIntent(pendingIntent)
+                .build()
+
+            NotificationManagerCompat.from(context).notify(NOTIFICATION_ID_A11Y_PAUSED, notification)
+            prefs.edit().putLong(KEY_WHATSAPP_A11Y_ALERT_LAST_MS, now).apply()
+            appendDiagEvent(context, "Alerted: WhatsApp Accessibility paused")
         } catch (_: Throwable) {
         }
     }

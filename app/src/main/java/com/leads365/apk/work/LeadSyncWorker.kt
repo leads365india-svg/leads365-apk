@@ -8,6 +8,7 @@ import androidx.work.workDataOf
 import com.leads365.apk.calls.CallLogReader
 import com.leads365.apk.calls.CallProcessingManager
 import com.leads365.apk.calls.CallProcessingResult
+import com.leads365.apk.calls.WhatsAppAccessibilityHelper
 import com.leads365.apk.core.AppError
 import com.leads365.apk.core.AppResult
 import com.leads365.apk.data.repository.CallRepository
@@ -38,6 +39,7 @@ class LeadSyncWorker(
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         val forceFullSync = inputData.getBoolean(KEY_FORCE_FULL_SYNC, false)
         Log.i(TAG, "Starting LeadSyncWorker. forceFullSync=$forceFullSync, attempt=$runAttemptCount")
+        WhatsAppAccessibilityHelper.notifyIfAccessibilityDisabled(applicationContext)
 
         val repository = try {
             val entryPoint = EntryPointAccessors.fromApplication(

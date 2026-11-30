@@ -6,6 +6,7 @@ import android.accessibilityservice.AccessibilityServiceInfo
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Rect
 import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
@@ -64,77 +65,85 @@ class WhatsAppCallAccessibilityService : AccessibilityService() {
     // ── AccessibilityService callbacks ──────────────────────────────────────
 
     override fun onServiceConnected() {
-        Log.i(TAG, "WhatsApp Accessibility Service connected")
-        resetCallState()
-        WhatsAppAccessibilityHelper.appendDiagEvent(this, "Service connected & ready")
-        // Runtime config is loaded from whatsapp_accessibility_config.xml,
-        // but set feedback type here defensively.
-        serviceInfo = serviceInfo?.also { info ->
-            info.feedbackType = AccessibilityServiceInfo.FEEDBACK_GENERIC
+        try {
+            Log.i(TAG, "WhatsApp Accessibility Service connected")
+            resetCallState()
+            WhatsAppAccessibilityHelper.appendDiagEvent(this, "Service connected & ready")
+            // Runtime config is loaded from whatsapp_accessibility_config.xml,
+            // but set feedback type here defensively.
+            serviceInfo = serviceInfo?.also { info ->
+                info.feedbackType = AccessibilityServiceInfo.FEEDBACK_GENERIC
+            }
+        } catch (t: Throwable) {
+            handleA11yThrowable(t)
         }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        event ?: return
-        val pkg = event.packageName?.toString() ?: return
-        if (pkg !in TARGET_PACKAGES) return
-
-        // Reset stale state immediately if VoipRecordingService already auto-stopped via watchdog
-        if (isCallActive) {
-            if (VoipRecordingService.isRunning) {
-                serviceConfirmedRunning = true
-            } else if (serviceConfirmedRunning || System.currentTimeMillis() - callStartTimeMs >= SERVICE_STARTUP_GRACE_MS) {
-                Log.i(TAG, "VoipRecordingService stopped externally — resetting active VoIP call state")
-                resetCallState()
-            }
-        }
-
-        val activeRoot = try { rootInActiveWindow } catch (_: Exception) { null }
-        val rootsToRecycle = mutableListOf<AccessibilityNodeInfo>()
-        if (activeRoot != null) rootsToRecycle.add(activeRoot)
-
         try {
-            val activePkg = activeRoot?.packageName?.toString()
-            val activeMatchesPackage = activeRoot != null && (activePkg == null || activePkg in TARGET_PACKAGES)
-            if (activeMatchesPackage &&
-                hasInCallControls(activeRoot!!) &&
-                (isCallActive || findCallTimerText(activeRoot) != null)
-            ) {
-                processWindowState(activeRoot, activePkg ?: pkg)
-                return
+            event ?: return
+            val pkg = event.packageName?.toString() ?: return
+            if (pkg !in TARGET_PACKAGES) return
+
+            // Reset stale state immediately if VoipRecordingService already auto-stopped via watchdog
+            if (isCallActive) {
+                if (VoipRecordingService.isRunning) {
+                    serviceConfirmedRunning = true
+                } else if (serviceConfirmedRunning || System.currentTimeMillis() - callStartTimeMs >= SERVICE_STARTUP_GRACE_MS) {
+                    Log.i(TAG, "VoipRecordingService stopped externally — resetting active VoIP call state")
+                    resetCallState()
+                }
             }
 
-            // Active window did not show complete call UI (or belonged to another window): inspect all WhatsApp windows
-            val windowCandidates = collectTargetWindowRoots(rootsToRecycle)
+            val activeRoot = try { rootInActiveWindow } catch (_: Throwable) { null }
+            val rootsToRecycle = mutableListOf<AccessibilityNodeInfo>()
+            if (activeRoot != null) rootsToRecycle.add(activeRoot)
 
-            if (!isCallActive) {
-                if (activeMatchesPackage) updateDetectedCallDirection(activeRoot!!)
-                windowCandidates.forEach { (node, _) -> updateDetectedCallDirection(node) }
+            try {
+                val activePkg = activeRoot?.packageName?.toString()
+                val activeMatchesPackage = activeRoot != null && (activePkg == null || activePkg in TARGET_PACKAGES)
+                if (activeMatchesPackage &&
+                    hasInCallControls(activeRoot!!) &&
+                    (isCallActive || findCallTimerText(activeRoot) != null)
+                ) {
+                    processWindowState(activeRoot, activePkg ?: pkg)
+                    return
+                }
+
+                // Active window did not show complete call UI (or belonged to another window): inspect all WhatsApp windows
+                val windowCandidates = collectTargetWindowRoots(rootsToRecycle)
+
+                if (!isCallActive) {
+                    if (activeMatchesPackage) updateDetectedCallDirection(activeRoot!!)
+                    windowCandidates.forEach { (node, _) -> updateDetectedCallDirection(node) }
+                }
+
+                val controlCandidate =
+                    windowCandidates.firstOrNull { (node, _) ->
+                        findCallTimerText(node) != null && hasInCallControls(node)
+                    } ?: windowCandidates.firstOrNull { (node, _) ->
+                        hasInCallControls(node)
+                    }
+
+                when {
+                    controlCandidate != null -> {
+                        processWindowState(controlCandidate.first, controlCandidate.second)
+                    }
+                    activeMatchesPackage -> {
+                        processWindowState(activeRoot!!, activePkg ?: pkg)
+                    }
+                    windowCandidates.isNotEmpty() -> {
+                        processWindowState(windowCandidates.first().first, windowCandidates.first().second)
+                    }
+                    isCallActive -> {
+                        schedulePendingStop()
+                    }
+                }
+            } finally {
+                rootsToRecycle.forEach { safeRecycle(it) }
             }
-
-            val controlCandidate =
-                windowCandidates.firstOrNull { (node, _) ->
-                    findCallTimerText(node) != null && hasInCallControls(node)
-                } ?: windowCandidates.firstOrNull { (node, _) ->
-                    hasInCallControls(node)
-                }
-
-            when {
-                controlCandidate != null -> {
-                    processWindowState(controlCandidate.first, controlCandidate.second)
-                }
-                activeMatchesPackage -> {
-                    processWindowState(activeRoot!!, activePkg ?: pkg)
-                }
-                windowCandidates.isNotEmpty() -> {
-                    processWindowState(windowCandidates.first().first, windowCandidates.first().second)
-                }
-                isCallActive -> {
-                    schedulePendingStop()
-                }
-            }
-        } finally {
-            rootsToRecycle.forEach { safeRecycle(it) }
+        } catch (t: Throwable) {
+            handleA11yThrowable(t)
         }
     }
 
@@ -315,54 +324,63 @@ class WhatsAppCallAccessibilityService : AccessibilityService() {
         stopHeartbeat()
         val runnable = object : Runnable {
             override fun run() {
-                if (!isCallActive) {
-                    heartbeatRunnable = null
-                    return
-                }
+                try {
+                    if (!isCallActive) {
+                        heartbeatRunnable = null
+                        return
+                    }
 
-                if (VoipRecordingService.isRunning) {
-                    serviceConfirmedRunning = true
-                } else if (serviceConfirmedRunning || System.currentTimeMillis() - callStartTimeMs >= SERVICE_STARTUP_GRACE_MS) {
-                    Log.i(TAG, "Heartbeat: VoipRecordingService no longer running — resetting call state")
-                    resetCallState()
-                    return
-                }
+                    if (VoipRecordingService.isRunning) {
+                        serviceConfirmedRunning = true
+                    } else if (serviceConfirmedRunning || System.currentTimeMillis() - callStartTimeMs >= SERVICE_STARTUP_GRACE_MS) {
+                        Log.i(TAG, "Heartbeat: VoipRecordingService no longer running — resetting call state")
+                        resetCallState()
+                        return
+                    }
 
-                val isScreenOn = try {
-                    powerManager?.isInteractive ?: true
-                } catch (_: Exception) {
-                    true
-                }
-
-                if (!isScreenOn) {
-                    // Screen is OFF (likely held to ear): never stop based on missing UI nodes
-                    heartbeatNoCallUiChecks = 0
-                } else {
-                    val mode = try {
-                        audioManager?.mode ?: AudioManager.MODE_NORMAL
+                    val isScreenOn = try {
+                        powerManager?.isInteractive ?: true
                     } catch (_: Exception) {
-                        AudioManager.MODE_NORMAL
+                        true
                     }
-                    val isInComm = mode == AudioManager.MODE_IN_COMMUNICATION || mode == AudioManager.MODE_IN_CALL
-                    val hasCallUi = hasActiveWhatsAppCallUi()
 
-                    if (!isInComm && !hasCallUi) {
-                        heartbeatNoCallUiChecks++
-                        if (heartbeatNoCallUiChecks >= HEARTBEAT_REQUIRED_NO_UI_CHECKS) {
-                            Log.i(
-                                TAG,
-                                "Heartbeat: screen ON, audio mode=$mode, and no WhatsApp call UI for $heartbeatNoCallUiChecks checks — stopping recording"
-                            )
-                            sendStopIntent(durationSec = elapsedCallSeconds())
-                            return
-                        }
-                    } else {
+                    if (!isScreenOn) {
+                        // Screen is OFF (likely held to ear): never stop based on missing UI nodes
                         heartbeatNoCallUiChecks = 0
-                    }
-                }
+                    } else {
+                        val mode = try {
+                            audioManager?.mode ?: AudioManager.MODE_NORMAL
+                        } catch (_: Exception) {
+                            AudioManager.MODE_NORMAL
+                        }
+                        val isInComm = mode == AudioManager.MODE_IN_COMMUNICATION || mode == AudioManager.MODE_IN_CALL
+                        val hasCallUi = hasActiveWhatsAppCallUi()
 
-                if (isCallActive) {
-                    stopHandler.postDelayed(this, HEARTBEAT_INTERVAL_MS)
+                        if (!isInComm && !hasCallUi) {
+                            heartbeatNoCallUiChecks++
+                            if (heartbeatNoCallUiChecks >= HEARTBEAT_REQUIRED_NO_UI_CHECKS) {
+                                Log.i(
+                                    TAG,
+                                    "Heartbeat: screen ON, audio mode=$mode, and no WhatsApp call UI for $heartbeatNoCallUiChecks checks — stopping recording"
+                                )
+                                sendStopIntent(durationSec = elapsedCallSeconds())
+                                return
+                            }
+                        } else {
+                            heartbeatNoCallUiChecks = 0
+                        }
+                    }
+
+                    if (isCallActive) {
+                        stopHandler.postDelayed(this, HEARTBEAT_INTERVAL_MS)
+                    }
+                } catch (t: Throwable) {
+                    handleA11yThrowable(t)
+                    if (isCallActive) {
+                        try {
+                            stopHandler.postDelayed(this, HEARTBEAT_INTERVAL_MS)
+                        } catch (_: Throwable) {}
+                    }
                 }
             }
         }
@@ -385,7 +403,7 @@ class WhatsAppCallAccessibilityService : AccessibilityService() {
                     safeRecycle(winRoot)
                 }
             }
-        } catch (_: Exception) {}
+        } catch (_: Throwable) {}
         return result
     }
 
@@ -405,7 +423,7 @@ class WhatsAppCallAccessibilityService : AccessibilityService() {
             return checkedRoots.any { node ->
                 findEndCallButton(node) != null || hasInCallControls(node)
             }
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             return false
         } finally {
             checkedRoots.forEach { safeRecycle(it) }
@@ -413,12 +431,19 @@ class WhatsAppCallAccessibilityService : AccessibilityService() {
     }
 
     private fun safeRecycle(node: AccessibilityNodeInfo?) {
-        if (node != null && Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        if (node != null && Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             @Suppress("DEPRECATION")
             try {
                 node.recycle()
-            } catch (_: Exception) {}
+            } catch (_: Throwable) {}
         }
+    }
+
+    private fun handleA11yThrowable(t: Throwable) {
+        try {
+            Log.e(TAG, "Accessibility error", t)
+            WhatsAppAccessibilityHelper.appendDiagEvent(this, "A11y err: ${t.javaClass.simpleName}")
+        } catch (_: Throwable) {}
     }
 
     private fun stopHeartbeat() {
@@ -431,10 +456,14 @@ class WhatsAppCallAccessibilityService : AccessibilityService() {
     private fun schedulePendingStop() {
         if (pendingStopRunnable != null) return // already scheduled
         val runnable = Runnable {
-            pendingStopRunnable = null
-            if (isCallActive) {
-                Log.i(TAG, "Call ended (debounce elapsed) — duration=${elapsedCallSeconds()}s")
-                sendStopIntent(durationSec = elapsedCallSeconds())
+            try {
+                pendingStopRunnable = null
+                if (isCallActive) {
+                    Log.i(TAG, "Call ended (debounce elapsed) — duration=${elapsedCallSeconds()}s")
+                    sendStopIntent(durationSec = elapsedCallSeconds())
+                }
+            } catch (t: Throwable) {
+                handleA11yThrowable(t)
             }
         }
         pendingStopRunnable = runnable
@@ -478,30 +507,12 @@ class WhatsAppCallAccessibilityService : AccessibilityService() {
 
     /**
      * Extracts caller name/number from the call screen.
-     * Checks known resource-id hints first, then falls back to the first prominent TextView
-     * that is neither a status label nor an encryption notice.
+     * Checks known resource-id hints and valid phone number patterns first, then falls back to
+     * upper call-header TextViews that are not status labels, timers, or device/UI noise.
      */
     private fun extractCallerIdentifier(root: AccessibilityNodeInfo): String? {
-        val idHints = listOf(
-            "com.whatsapp:id/call_screen_title",
-            "com.whatsapp:id/name",
-            "com.whatsapp.w4b:id/call_screen_title",
-            "com.whatsapp.w4b:id/name"
-        )
-        val hintedName = idHints.firstNotNullOfOrNull { hint ->
-            bfsFind(root) { node ->
-                node.viewIdResourceName == hint && !node.text.isNullOrBlank()
-            }?.text?.toString()
-        }
-        if (hintedName != null) return hintedName
-        // Fallback: first visible, non-empty TextView that isn't a status/encryption label
-        return bfsFind(root) { node ->
-            val text = node.text?.toString() ?: ""
-            text.isNotBlank()
-                    && !text.matches(TIMER_REGEX)
-                    && !STATUS_LABELS.any { text.contains(it, ignoreCase = true) }
-                    && node.className?.contains("TextView") == true
-        }?.text?.toString()
+        val screenHeightPx = runCatching { resources?.displayMetrics?.heightPixels ?: 0 }.getOrDefault(0)
+        return extractCallerIdentifierInTree(root, screenHeightPx)
     }
 
     /**
@@ -693,6 +704,166 @@ class WhatsAppCallAccessibilityService : AccessibilityService() {
                 !normalizedDesc.contains("notifications muted") &&
                 (normalizedDesc != "muted" || isNodeOrParentClickable)
             return descHasMute
+        }
+
+        private val CALLER_VIEW_ID_TOKENS = listOf(
+            "call_screen_title",
+            "name",
+            "contact_name",
+            "subtitle"
+        )
+
+        private val PHONE_CANDIDATE_REGEX = Regex("""^\+?[\d\s\-().]{7,25}$""")
+        private val ISO_DATE_REGEX = Regex("""^\d{4}[-/]\d{2}[-/]\d{2}$""")
+        private val DATA_SIZE_UNIT_REGEX = Regex(
+            """(?:^|[^a-zA-Z])(?:mb|kb)(?:ps|[^a-zA-Z]|$)""",
+            RegexOption.IGNORE_CASE
+        )
+        private val REJECTED_CALLER_SUBSTRINGS = listOf(
+            "%",
+            "performance",
+            "today",
+            "yesterday",
+            "last ",
+            "battery",
+            "charging",
+            "@"
+        )
+
+        internal data class CallerTextCandidate(
+            val text: String,
+            val hintRank: Int,
+            val isPhone: Boolean,
+            val isTextView: Boolean,
+            val headerBucket: Int,
+            val order: Int
+        )
+
+        internal fun callerIdHintRank(viewId: String?): Int {
+            if (viewId.isNullOrBlank()) return -1
+            val normalized = viewId.trim().lowercase()
+            for ((index, token) in CALLER_VIEW_ID_TOKENS.withIndex()) {
+                if (normalized == "com.whatsapp:id/$token" ||
+                    normalized == "com.whatsapp.w4b:id/$token" ||
+                    normalized.endsWith(":id/$token")
+                ) {
+                    return index
+                }
+            }
+            return -1
+        }
+
+        internal fun isValidPhoneCandidate(raw: CharSequence?): Boolean {
+            val trimmed = raw?.toString()?.trim() ?: return false
+            if (trimmed.length !in 7..25) return false
+            if (!PHONE_CANDIDATE_REGEX.matches(trimmed)) return false
+            if (ISO_DATE_REGEX.matches(trimmed)) return false
+            val digitCount = trimmed.count { it.isDigit() }
+            return digitCount in 7..15
+        }
+
+        private fun isStatusOrTimerText(trimmed: String): Boolean =
+            trimmed.matches(TIMER_REGEX) ||
+                STATUS_LABELS.any { trimmed.contains(it, ignoreCase = true) } ||
+                INCOMING_CALL_PHRASES.any { trimmed.contains(it, ignoreCase = true) }
+
+        private fun hasRejectedUiKeyword(trimmed: String): Boolean {
+            val lower = trimmed.lowercase()
+            return REJECTED_CALLER_SUBSTRINGS.any { lower.contains(it) } ||
+                DATA_SIZE_UNIT_REGEX.containsMatchIn(lower)
+        }
+
+        internal fun isRejectedCallerText(raw: CharSequence?): Boolean {
+            val trimmed = raw?.toString()?.trim() ?: return true
+            if (trimmed.isEmpty()) return true
+            if (isValidPhoneCandidate(trimmed)) return false
+            return trimmed.length > 45 ||
+                isStatusOrTimerText(trimmed) ||
+                hasRejectedUiKeyword(trimmed)
+        }
+
+        internal fun selectBestCallerCandidate(candidates: List<CallerTextCandidate>): String? {
+            if (candidates.isEmpty()) return null
+
+            val hintedCandidate = candidates
+                .filter { candidate ->
+                    candidate.hintRank >= 0 &&
+                        (candidate.isPhone ||
+                            (!isStatusOrTimerText(candidate.text) &&
+                                (candidate.hintRank < 3 || !isRejectedCallerText(candidate.text))))
+                }
+                .minWithOrNull(
+                    compareBy<CallerTextCandidate>(
+                        { if (it.headerBucket == 2) 1 else 0 },
+                        { it.hintRank },
+                        { it.headerBucket },
+                        { it.order }
+                    )
+                )
+            if (hintedCandidate != null) return hintedCandidate.text
+
+            val phoneCandidate = candidates
+                .filter { it.isPhone }
+                .minWithOrNull(
+                    compareBy<CallerTextCandidate>(
+                        { it.headerBucket },
+                        { if (it.isTextView) 0 else 1 },
+                        { it.order }
+                    )
+                )
+            if (phoneCandidate != null) return phoneCandidate.text
+
+            return candidates
+                .filter { it.isTextView && !isRejectedCallerText(it.text) }
+                .minWithOrNull(
+                    compareBy<CallerTextCandidate>(
+                        { it.headerBucket },
+                        { it.order }
+                    )
+                )
+                ?.text
+        }
+
+        internal fun extractCallerIdentifierInTree(
+            root: AccessibilityNodeInfo,
+            screenHeightPx: Int = 0
+        ): String? {
+            val candidates = mutableListOf<CallerTextCandidate>()
+            val queue = ArrayDeque<AccessibilityNodeInfo>()
+            queue.add(root)
+            val rect = Rect()
+            val headerCutoffPx = if (screenHeightPx > 0) (screenHeightPx * 0.45f).toInt() else -1
+            var order = 0
+
+            while (queue.isNotEmpty()) {
+                val node = queue.removeFirst()
+                val text = node.text?.toString()?.trim()
+                if (!text.isNullOrBlank()) {
+                    rect.setEmpty()
+                    node.getBoundsInScreen(rect)
+                    val hasValidBounds = headerCutoffPx > 0 && rect.bottom > rect.top && rect.top >= 0
+                    val headerBucket = when {
+                        !hasValidBounds -> 1
+                        rect.top <= headerCutoffPx -> 0
+                        else -> 2
+                    }
+                    candidates.add(
+                        CallerTextCandidate(
+                            text = text,
+                            hintRank = callerIdHintRank(node.viewIdResourceName),
+                            isPhone = isValidPhoneCandidate(text),
+                            isTextView = node.className?.contains("TextView") == true,
+                            headerBucket = headerBucket,
+                            order = order++
+                        )
+                    )
+                }
+                for (i in 0 until node.childCount) {
+                    node.getChild(i)?.let { queue.add(it) }
+                }
+            }
+
+            return selectBestCallerCandidate(candidates)
         }
 
         private fun bfsFind(

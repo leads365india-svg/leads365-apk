@@ -578,6 +578,73 @@ class WhatsAppVoipPipelineTest {
     }
 
     @Test
+    fun `WhatsAppCallAccessibilityService hardens caller extraction against overlay noise and prefers header or phone`() {
+        // 1. Known resource ID tokens rank cleanly across com.whatsapp / w4b / generic :id/<token>
+        assertEquals(0, WhatsAppCallAccessibilityService.callerIdHintRank("com.whatsapp:id/call_screen_title"))
+        assertEquals(0, WhatsAppCallAccessibilityService.callerIdHintRank("com.whatsapp.w4b:id/call_screen_title"))
+        assertEquals(1, WhatsAppCallAccessibilityService.callerIdHintRank("com.whatsapp.w4b:id/name"))
+        assertEquals(2, WhatsAppCallAccessibilityService.callerIdHintRank("com.clone.whatsapp:id/contact_name"))
+        assertEquals(3, WhatsAppCallAccessibilityService.callerIdHintRank("com.whatsapp:id/subtitle"))
+        assertEquals(-1, WhatsAppCallAccessibilityService.callerIdHintRank("com.android.systemui:id/battery_percent"))
+
+        // 2. Non-caller UI noise rejection vs real names and phone patterns
+        assertTrue(WhatsAppCallAccessibilityService.isRejectedCallerText("Battery 85%"))
+        assertTrue(WhatsAppCallAccessibilityService.isRejectedCallerText("Performance mode"))
+        assertTrue(WhatsAppCallAccessibilityService.isRejectedCallerText("Today 10:30 AM"))
+        assertTrue(WhatsAppCallAccessibilityService.isRejectedCallerText("Yesterday 245 MB"))
+        assertTrue(WhatsAppCallAccessibilityService.isRejectedCallerText("Last seen 2h ago"))
+        assertTrue(WhatsAppCallAccessibilityService.isRejectedCallerText("Charging rapidly"))
+        assertTrue(WhatsAppCallAccessibilityService.isRejectedCallerText("12 KB/s"))
+        assertTrue(WhatsAppCallAccessibilityService.isRejectedCallerText("@support_handle"))
+        assertTrue(WhatsAppCallAccessibilityService.isRejectedCallerText("A".repeat(46)))
+
+        assertFalse(WhatsAppCallAccessibilityService.isRejectedCallerText("Dr. Gambhir Clinic"))
+        assertFalse(WhatsAppCallAccessibilityService.isRejectedCallerText("Ambani Traders"))
+        assertTrue(WhatsAppCallAccessibilityService.isValidPhoneCandidate("+91 96936 87418"))
+        assertFalse(WhatsAppCallAccessibilityService.isRejectedCallerText("+91 96936 87418"))
+
+        // 3. Fallback skips noise, skips status/timer, prefers upper 45% header TextView
+        val noiseCandidates = listOf(
+            WhatsAppCallAccessibilityService.Companion.CallerTextCandidate("Battery 85%", -1, false, true, 0, 0),
+            WhatsAppCallAccessibilityService.Companion.CallerTextCandidate("Today 120 MB", -1, false, true, 0, 1),
+            WhatsAppCallAccessibilityService.Companion.CallerTextCandidate("0:42", -1, false, true, 0, 2),
+            WhatsAppCallAccessibilityService.Companion.CallerTextCandidate("Speaker", -1, false, true, 2, 3),
+            WhatsAppCallAccessibilityService.Companion.CallerTextCandidate("Ananya Clinic", -1, false, true, 0, 4)
+        )
+        assertEquals("Ananya Clinic", WhatsAppCallAccessibilityService.selectBestCallerCandidate(noiseCandidates))
+
+        // 4. Phone number candidate beats unrelated non-hinted header TextView
+        val phoneOverGenericText = listOf(
+            WhatsAppCallAccessibilityService.Companion.CallerTextCandidate("Connected", -1, false, true, 0, 0),
+            WhatsAppCallAccessibilityService.Companion.CallerTextCandidate("+91 96936 87418", -1, true, true, 0, 1)
+        )
+        assertEquals("+91 96936 87418", WhatsAppCallAccessibilityService.selectBestCallerCandidate(phoneOverGenericText))
+
+        // 5. Hinted call_screen_title wins even if subtitle shows status; subtitle with status is skipped
+        val hintedCandidates = listOf(
+            WhatsAppCallAccessibilityService.Companion.CallerTextCandidate("End-to-end encrypted", 3, false, true, 0, 0),
+            WhatsAppCallAccessibilityService.Companion.CallerTextCandidate("Calling", 0, false, true, 0, 1),
+            WhatsAppCallAccessibilityService.Companion.CallerTextCandidate("Rohan Verma", 2, false, true, 0, 2)
+        )
+        assertEquals("Rohan Verma", WhatsAppCallAccessibilityService.selectBestCallerCandidate(hintedCandidates))
+
+        // 6. AccessibilityNodeInfo tree smoke check
+        val callerNode = AccessibilityNodeInfo.obtain().apply {
+            viewIdResourceName = "com.whatsapp.w4b:id/contact_name"
+            className = "android.widget.TextView"
+            text = "Sharma Hospital"
+        }
+        try {
+            assertEquals(
+                "Sharma Hospital",
+                WhatsAppCallAccessibilityService.extractCallerIdentifierInTree(callerNode, screenHeightPx = 2400)
+            )
+        } finally {
+            callerNode.recycle()
+        }
+    }
+
+    @Test
     fun `CallRepositoryImpl clears stale deleted-lead 404 link and retries unlinked with autoCreateLead`() = runBlocking {
         val staleCallId = "wa_voip_tenant_wa_01_install_wa_01_1732611111000"
         val callEntity = com.leads365.apk.database.entity.CallEntity(

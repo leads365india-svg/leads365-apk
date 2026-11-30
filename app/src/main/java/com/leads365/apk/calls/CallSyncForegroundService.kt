@@ -81,6 +81,7 @@ class CallSyncForegroundService : Service() {
         }
 
         startInForeground()
+        WhatsAppAccessibilityHelper.notifyIfAccessibilityDisabled(applicationContext)
 
         // Ensure CallStateObserver is active
         if (callStateObserver?.isObserving() != true) {
