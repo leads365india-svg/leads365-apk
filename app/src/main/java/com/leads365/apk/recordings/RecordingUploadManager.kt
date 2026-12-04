@@ -20,6 +20,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.net.SocketTimeoutException
 import java.security.MessageDigest
+import java.util.concurrent.TimeUnit
 import javax.inject.Inject
 import javax.inject.Named
 import javax.inject.Singleton
@@ -61,6 +62,17 @@ open class RecordingUploadManager @Inject constructor(
     private val tokenProvider: TokenProvider,
     @Named("baseUrl") private val baseUrl: String
 ) {
+
+    internal val uploadHttpClient: OkHttpClient by lazy {
+        runCatching {
+            okHttpClient.newBuilder()
+                .connectTimeout(45, TimeUnit.SECONDS)
+                .writeTimeout(5, TimeUnit.MINUTES)
+                .readTimeout(5, TimeUnit.MINUTES)
+                .callTimeout(0, TimeUnit.MILLISECONDS)
+                .build()
+        }.getOrElse { okHttpClient }
+    }
 
     open fun openStream(uriString: String): InputStream? {
         return try {
@@ -149,11 +161,11 @@ open class RecordingUploadManager @Inject constructor(
             )
         }
 
-        // 1. Max File Size Enforcement (50MB upfront check)
+        // 1. Max File Size Enforcement (200MB upfront check)
         if (task.fileSizeBytes > MAX_FILE_SIZE_BYTES) {
             return@withContext UploadExecutionResult.PermanentFailure(
                 413,
-                "File size (${task.fileSizeBytes} bytes) exceeds maximum permitted 50MB limit"
+                "File size (${task.fileSizeBytes} bytes) exceeds maximum permitted 200MB limit"
             )
         }
 
@@ -167,7 +179,7 @@ open class RecordingUploadManager @Inject constructor(
         if (totalBytes > MAX_FILE_SIZE_BYTES) {
             return@withContext UploadExecutionResult.PermanentFailure(
                 413,
-                "File size ($totalBytes bytes) exceeds maximum permitted 50MB limit"
+                "File size ($totalBytes bytes) exceeds maximum permitted 200MB limit"
             )
         }
 
@@ -236,9 +248,9 @@ open class RecordingUploadManager @Inject constructor(
         }
         requestBuilder.addHeader("Authorization", "Bearer $token")
 
-        // 6. Execute Streaming Upload
+        // 6. Execute Streaming Upload with long-transfer OkHttp timeouts
         try {
-            okHttpClient.newCall(requestBuilder.build()).execute().use { response ->
+            uploadHttpClient.newCall(requestBuilder.build()).execute().use { response ->
                 val code = response.code
                 val responseBody = response.body?.string().orEmpty()
 
@@ -274,7 +286,7 @@ open class RecordingUploadManager @Inject constructor(
                         UploadExecutionResult.RetryableFailure(404, sanitized)
                     }
                     413 -> {
-                        UploadExecutionResult.PermanentFailure(413, "File exceeds maximum permitted size (50MB)")
+                        UploadExecutionResult.PermanentFailure(413, "File exceeds maximum permitted size (200MB)")
                     }
                     415 -> {
                         UploadExecutionResult.RejectedByServer(415, "Server rejected media type: $resolvedMime")
@@ -342,8 +354,12 @@ open class RecordingUploadManager @Inject constructor(
 
     companion object {
         private const val TAG = "RecordingUploadManager"
-        private const val BUFFER_SIZE = 8192
-        const val MAX_FILE_SIZE_BYTES = 50 * 1024 * 1024L // 50MB
+        private const val BUFFER_SIZE = 65_536
+        const val MAX_FILE_SIZE_BYTES = 200L * 1024L * 1024L // 200MB
+
+        internal const val UPLOAD_CONNECT_TIMEOUT_SEC = 45L
+        internal const val UPLOAD_WRITE_TIMEOUT_MIN = 5L
+        internal const val UPLOAD_READ_TIMEOUT_MIN = 5L
 
         val ALLOWED_MIME_TYPES = setOf(
             "audio/m4a",

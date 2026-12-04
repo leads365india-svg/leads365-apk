@@ -15,8 +15,8 @@ android {
         applicationId = "com.leads365.apk"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0-phase2"
+        versionCode = 2
+        versionName = "1.0.1-phase2"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -35,7 +35,7 @@ android {
             dimension = "environment"
             applicationIdSuffix = ".dev"
             versionNameSuffix = "-dev"
-            val defaultLiveUrl = "https://leadmanagementsystem-hdtp.onrender.com/api/"
+            val defaultLiveUrl = "https://leadmanagementsystem-ji6g.onrender.com/api/"
             val devBackendUrl = (project.findProperty("devBackendUrl") as? String)
                 ?: (project.findProperty("devHost") as? String)?.let { "http://${it}:5000/api/" }
                 ?: System.getenv("DEV_BACKEND_URL")

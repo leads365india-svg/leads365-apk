@@ -274,14 +274,14 @@ class Phase8UploadPipelineTest {
     }
 
     @Test(timeout = 10_000)
-    fun `oversized file exceeding 50MB is halted immediately as PermanentFailure`() = runBlocking {
+    fun `oversized file exceeding 200MB is halted immediately as PermanentFailure`() = runBlocking {
         val uploader = createTestUploader()
         val task = UploadTaskEntity(
             id = "task_007",
             callId = "call_107",
             localFileUri = "content://media/audio/huge.m4a",
             fileName = "huge.m4a",
-            fileSizeBytes = 51 * 1024 * 1024L, // 51 MB
+            fileSizeBytes = 201 * 1024 * 1024L, // 201 MB
             status = UploadTaskEntity.STATE_FILE_FOUND
         )
 
@@ -289,8 +289,29 @@ class Phase8UploadPipelineTest {
 
         assertTrue(result is UploadExecutionResult.PermanentFailure)
         val failure = result as UploadExecutionResult.PermanentFailure
-        assertTrue(failure.reason.contains("50MB limit"))
+        assertTrue(failure.reason.contains("200MB limit"))
         assertNull("No network request should have been sent for oversized file", lastCapturedRequest)
+    }
+
+    @Test(timeout = 10_000)
+    fun `150MB recording size passes upfront size cap and uploads`() = runBlocking {
+        val uploader = createTestUploader()
+        val task = UploadTaskEntity(
+            id = "task_150mb",
+            callId = "call_150mb",
+            localFileUri = "content://media/audio/long_call.m4a",
+            fileName = "long_call.m4a",
+            fileSizeBytes = 150 * 1024 * 1024L,
+            status = UploadTaskEntity.STATE_FILE_FOUND
+        )
+
+        val result = uploader.uploadRecording(task)
+
+        assertTrue("150MB recording must not be rejected by 50MB client cap", result is UploadExecutionResult.Success)
+        assertEquals(45_000, uploader.uploadHttpClient.connectTimeoutMillis)
+        assertEquals(300_000, uploader.uploadHttpClient.writeTimeoutMillis)
+        assertEquals(300_000, uploader.uploadHttpClient.readTimeoutMillis)
+        assertEquals(0, uploader.uploadHttpClient.callTimeoutMillis)
     }
 
     @Test(timeout = 10_000)

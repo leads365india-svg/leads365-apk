@@ -326,7 +326,7 @@ class UploadSelectionAndStartupOptimizationTest {
             context = context,
             okHttpClient = mockOkHttpClient,
             tokenProvider = mockTokenProvider,
-            baseUrl = "https://leadmanagementsystem-hdtp.onrender.com/api/"
+            baseUrl = "https://leadmanagementsystem-ji6g.onrender.com/api/"
         )
 
         val jsonError = """{"success":false,"error":"Call record not found on server"}"""

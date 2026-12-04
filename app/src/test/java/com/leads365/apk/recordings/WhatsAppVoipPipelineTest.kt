@@ -295,8 +295,8 @@ class WhatsAppVoipPipelineTest {
     fun `VoipRecordingService watchdog auto-stops only after sawCommunicationMode and enforces 44_1kHz 64kbps config`() {
         assertEquals(44_100, VoipRecordingService.AUDIO_SAMPLING_RATE)
         assertEquals(64_000, VoipRecordingService.AUDIO_ENCODING_BITRATE)
-        assertEquals(45L * 1024L * 1024L, VoipRecordingService.MAX_FILE_SIZE_BYTES)
-        assertEquals(45 * 60, VoipRecordingService.MAX_RECORDING_DURATION_SEC)
+        assertEquals(195L * 1024L * 1024L, VoipRecordingService.MAX_FILE_SIZE_BYTES)
+        assertEquals(120 * 60, VoipRecordingService.MAX_RECORDING_DURATION_SEC)
         assertEquals(1_500L, VoipRecordingService.SILENCE_CHECK_DELAY_MS)
         assertEquals(
             listOf(
@@ -377,17 +377,17 @@ class WhatsAppVoipPipelineTest {
             nonCommChecks = 0,
             elapsedSec = VoipRecordingService.MAX_RECORDING_DURATION_SEC
         )
-        assertTrue("45-minute hard safety ceiling must auto-stop capture", maxDurationStop.shouldStop)
+        assertTrue("120-minute hard safety ceiling must auto-stop capture", maxDurationStop.shouldStop)
     }
 
     @Test
-    fun `RecordingUploadWorker treats 413 50MB limit as permanent failure and cleans up managed VoIP file`() {
-        // Must NEVER match "50" inside "50MB limit" as transient HTTP 50x
+    fun `RecordingUploadWorker treats 413 200MB limit as permanent failure and cleans up managed VoIP file`() {
+        // Must NEVER match "50"/"200" inside size-limit error strings as transient HTTP 5xx
         assertFalse(
-            "413 50MB limit must never be retried as transient",
+            "413 200MB limit must never be retried as transient",
             RecordingUploadWorker.isTransientFailure(
                 statusCode = 413,
-                reason = "File size (53300000 bytes) exceeds maximum permitted 50MB limit"
+                reason = "File size (210763776 bytes) exceeds maximum permitted 200MB limit"
             )
         )
         assertFalse(
@@ -395,8 +395,8 @@ class WhatsAppVoipPipelineTest {
             RecordingUploadWorker.isTransientFailure(statusCode = 413, reason = "HTTP 500 text")
         )
         assertFalse(
-            "50MB string without status code must never trigger retry",
-            RecordingUploadWorker.isTransientFailure(statusCode = null, reason = "File exceeds 50MB limit")
+            "200MB string without status code must never trigger retry",
+            RecordingUploadWorker.isTransientFailure(statusCode = null, reason = "File exceeds 200MB limit")
         )
 
         // Explicit 5xx / network errors remain transient
@@ -502,7 +502,15 @@ class WhatsAppVoipPipelineTest {
         )
         assertEquals(
             android.provider.CallLog.Calls.INCOMING_TYPE,
+            WhatsAppCallAccessibilityService.classifyCallDirectionText("Incoming video call", null)
+        )
+        assertNull(
+            "Generic WhatsApp Business voice call label must NOT force INCOMING_TYPE",
             WhatsAppCallAccessibilityService.classifyCallDirectionText(null, "WhatsApp Business voice call")
+        )
+        assertNull(
+            "Generic WhatsApp voice call label must NOT force INCOMING_TYPE",
+            WhatsAppCallAccessibilityService.classifyCallDirectionText("WhatsApp voice call", null)
         )
         assertEquals(
             android.provider.CallLog.Calls.INCOMING_TYPE,
@@ -521,19 +529,55 @@ class WhatsAppVoipPipelineTest {
             WhatsAppCallAccessibilityService.classifyCallDirectionText("Ringing", null)
         )
 
-        val incomingTreeNode = AccessibilityNodeInfo.obtain().apply {
+        val outgoingBusinessCallingNode = AccessibilityNodeInfo.obtain().apply {
+            text = "WhatsApp Business voice call"
+            contentDescription = "Calling…"
+        }
+        val outgoingBusinessRingingNode = AccessibilityNodeInfo.obtain().apply {
             text = "WhatsApp Business voice call"
             contentDescription = "Ringing"
         }
+        val incomingExplicitNode = AccessibilityNodeInfo.obtain().apply {
+            text = "Incoming voice call"
+            contentDescription = "Swipe up to accept"
+        }
+        val incomingActionNode = AccessibilityNodeInfo.obtain().apply {
+            text = "WhatsApp Business voice call"
+            contentDescription = "Answer"
+        }
         try {
             assertEquals(
-                "Incoming cues must win over generic Ringing cue",
+                "Outgoing WhatsApp Business call showing Calling must classify as OUTGOING_TYPE",
+                android.provider.CallLog.Calls.OUTGOING_TYPE,
+                WhatsAppCallAccessibilityService.detectCallDirectionInTree(outgoingBusinessCallingNode)
+            )
+            assertEquals(
+                "Outgoing WhatsApp Business call showing Ringing alongside generic banner must classify as OUTGOING_TYPE",
+                android.provider.CallLog.Calls.OUTGOING_TYPE,
+                WhatsAppCallAccessibilityService.detectCallDirectionInTree(outgoingBusinessRingingNode)
+            )
+            assertEquals(
+                "Explicit incoming cues must classify as INCOMING_TYPE",
                 android.provider.CallLog.Calls.INCOMING_TYPE,
-                WhatsAppCallAccessibilityService.detectCallDirectionInTree(incomingTreeNode)
+                WhatsAppCallAccessibilityService.detectCallDirectionInTree(incomingExplicitNode)
+            )
+            assertEquals(
+                "Answer/Decline action with generic W4B banner must classify as INCOMING_TYPE",
+                android.provider.CallLog.Calls.INCOMING_TYPE,
+                WhatsAppCallAccessibilityService.detectCallDirectionInTree(incomingActionNode)
             )
         } finally {
-            incomingTreeNode.recycle()
+            outgoingBusinessCallingNode.recycle()
+            outgoingBusinessRingingNode.recycle()
+            incomingExplicitNode.recycle()
+            incomingActionNode.recycle()
         }
+
+        // Generic W4B banner must still be filtered out from caller name extraction
+        assertTrue(
+            "Generic W4B label must not be extracted as caller name",
+            WhatsAppCallAccessibilityService.isRejectedCallerText("WhatsApp Business voice call")
+        )
 
         // 2. VoipCallEnqueueHelper persists INCOMING_TYPE when detected
         val audioFile = File(voipDir, "WA_incoming_1732600000000.m4a").apply {
@@ -701,6 +745,78 @@ class WhatsAppVoipPipelineTest {
         assertNotNull(updatedCall)
         assertEquals("SYNCED", updatedCall!!.syncStatus)
         assertEquals("srv_lead_recreated_1", updatedCall.leadId)
+    }
+
+    @Test
+    fun `outgoing WhatsApp Business VoIP call is never classified, queued, or reported as INCOMING`() = runBlocking {
+        // Long chat conversation text must not falsely flip pre-call state to INCOMING
+        assertNull(
+            "Long chat text mentioning accept/answer must be ignored",
+            WhatsAppCallAccessibilityService.classifyCallDirectionText(
+                "Please accept this quotation and answer when free",
+                null
+            )
+        )
+
+        // Enqueue unlinked outgoing WhatsApp Business Call (no matching CRM lead)
+        val outgoingAudioFile = File(voipDir, "WA_outgoing_w4b_1732622222000.m4a").apply {
+            writeBytes(ByteArray(4096) { 0x33 })
+        }
+        val enqueued = enqueueHelper.enqueueVoipRecording(
+            callerIdentifier = "+917062626212",
+            sourceApp = "com.whatsapp.w4b",
+            file = outgoingAudioFile,
+            startTimeMs = 1732622222000L,
+            durationSec = 41,
+            callType = android.provider.CallLog.Calls.OUTGOING_TYPE
+        )
+        assertTrue(enqueued)
+
+        val expectedCallId = "wa_voip_tenant_wa_01_install_wa_01_1732622222000"
+        val savedOutgoing = database.callDao().getByClientCallId(expectedCallId)
+        assertNotNull(savedOutgoing)
+        assertEquals(android.provider.CallLog.Calls.OUTGOING_TYPE, savedOutgoing!!.callType)
+        assertEquals("WhatsApp Business Call • +917062626212", savedOutgoing.notes)
+
+        // UI ViewModel must NOT mark unlinked outgoing WhatsApp calls as Unlinked Inbound
+        val uiModels = com.leads365.apk.ui.calls.CallsViewModel.mapCallRecords(listOf(savedOutgoing), emptyList())
+        assertEquals(1, uiModels.size)
+        assertFalse(
+            "Unlinked outgoing call must not be labeled Unlinked Inbound",
+            uiModels.first().isUnlinkedInbound
+        )
+
+        // Backend report must send OUTGOING, call_type=2, and autoCreateLead=null
+        val capturedRequests = mutableListOf<CallReportRequest>()
+        val mockApi = object : CallApiService {
+            override suspend fun reportCall(request: CallReportRequest): CallReportResponse {
+                capturedRequests.add(request)
+                return CallReportResponse(
+                    success = true,
+                    callId = "srv_w4b_out_1",
+                    leadId = null,
+                    autoLeadCreated = false
+                )
+            }
+        }
+        val repo = CallRepositoryImpl(
+            callDao = database.callDao(),
+            callApiService = mockApi,
+            dispatcher = Dispatchers.Unconfined,
+            tokenProvider = tokenProvider,
+            uploadTaskDao = database.uploadTaskDao(),
+            recordingDiscoveryCoordinator = null,
+            context = context
+        )
+        val reportResult = repo.reportCallToBackend(expectedCallId)
+        assertTrue(reportResult is AppResult.Success)
+        assertEquals(1, capturedRequests.size)
+        val req = capturedRequests.first()
+        assertEquals("OUTGOING", req.callDirection)
+        assertEquals(android.provider.CallLog.Calls.OUTGOING_TYPE, req.callType)
+        assertNull("Outgoing call must never request auto_create_lead", req.autoCreateLead)
+        assertEquals("whatsapp_voip", req.source)
+        assertEquals("com.whatsapp.w4b", req.sourceApp)
     }
 
     private data class ScheduledUpload(

@@ -288,7 +288,7 @@ class CallRepositoryImpl(
             call.notes?.contains("Unlinked") == true ||
             call.notes?.contains("Missed") == true
 
-        val isAutoLead = isUnlinkedOrAuto && (
+        val isAutoLead = isUnlinkedOrAuto && call.callType != CallLog.Calls.OUTGOING_TYPE && (
             call.callType == CallLog.Calls.INCOMING_TYPE ||
             call.callType == CallLog.Calls.MISSED_TYPE ||
             call.callType == CallLog.Calls.REJECTED_TYPE ||
@@ -389,14 +389,17 @@ class CallRepositoryImpl(
                         leadDao.insert(canonicalLead)
                         leadDao.deleteById(oldLeadId)
                     } else {
+                        val isInboundOrMissedCall = call.callType == CallLog.Calls.INCOMING_TYPE ||
+                            call.callType == CallLog.Calls.MISSED_TYPE ||
+                            call.callType == CallLog.Calls.REJECTED_TYPE
                         val newLead = LeadEntity(
                             id = serverLeadId,
-                            name = "Unknown Caller - ${call.normalizedNumber}",
+                            name = if (isInboundOrMissedCall) "Unknown Caller - ${call.normalizedNumber}" else call.rawNumber.ifBlank { call.normalizedNumber },
                             rawNumber = call.rawNumber,
                             normalizedNumber = call.normalizedNumber,
                             status = "New",
                             isDoNotRecord = false,
-                            notes = call.notes ?: "Auto-captured from answered incoming call",
+                            notes = call.notes ?: if (isInboundOrMissedCall) "Auto-captured from answered incoming call" else "",
                             createdAtEpochMs = call.startTimeEpochMs,
                             updatedAtEpochMs = System.currentTimeMillis(),
                             workspaceId = call.workspaceId ?: tokenProvider?.getActiveWorkspaceId()?.trim()?.ifEmpty { null },
@@ -568,9 +571,10 @@ class CallRepositoryImpl(
                         callDao.update(updated)
                     } else if (candidates.isEmpty()) {
                         // Genuinely new call record
-                        val directionInt = when (dto.callDirection ?: dto.direction) {
-                            "INCOMING", "inbound" -> CallLog.Calls.INCOMING_TYPE
-                            "OUTGOING", "outbound" -> CallLog.Calls.OUTGOING_TYPE
+                        val normalizedDir = (dto.callDirection ?: dto.direction)?.trim()?.uppercase()
+                        val directionInt = when (normalizedDir) {
+                            "INCOMING", "INBOUND" -> CallLog.Calls.INCOMING_TYPE
+                            "OUTGOING", "OUTBOUND" -> CallLog.Calls.OUTGOING_TYPE
                             "MISSED" -> CallLog.Calls.MISSED_TYPE
                             "REJECTED" -> CallLog.Calls.REJECTED_TYPE
                             else -> CallLog.Calls.OUTGOING_TYPE
@@ -701,7 +705,8 @@ class CallRepositoryImpl(
                                 CallLog.Calls.INCOMING_TYPE -> com.leads365.apk.core.CallDirection.INCOMING
                                 CallLog.Calls.OUTGOING_TYPE -> com.leads365.apk.core.CallDirection.OUTGOING
                                 CallLog.Calls.MISSED_TYPE -> com.leads365.apk.core.CallDirection.MISSED
-                                else -> com.leads365.apk.core.CallDirection.INCOMING
+                                CallLog.Calls.REJECTED_TYPE -> com.leads365.apk.core.CallDirection.MISSED
+                                else -> com.leads365.apk.core.CallDirection.UNKNOWN
                             }
                         )
                         val discoveryResult = discoveryCoordinator.discoverAndMatchRecording(
@@ -794,7 +799,8 @@ class CallRepositoryImpl(
                         CallLog.Calls.INCOMING_TYPE -> com.leads365.apk.core.CallDirection.INCOMING
                         CallLog.Calls.OUTGOING_TYPE -> com.leads365.apk.core.CallDirection.OUTGOING
                         CallLog.Calls.MISSED_TYPE -> com.leads365.apk.core.CallDirection.MISSED
-                        else -> com.leads365.apk.core.CallDirection.INCOMING
+                        CallLog.Calls.REJECTED_TYPE -> com.leads365.apk.core.CallDirection.MISSED
+                        else -> com.leads365.apk.core.CallDirection.UNKNOWN
                     }
                 )
 

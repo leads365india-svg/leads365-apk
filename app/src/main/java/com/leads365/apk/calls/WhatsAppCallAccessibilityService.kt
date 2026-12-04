@@ -47,6 +47,7 @@ class WhatsAppCallAccessibilityService : AccessibilityService() {
     private var currentCaller           = ""
     private var currentSourceApp        = ""
     private var detectedCallType: Int   = CallLog.Calls.OUTGOING_TYPE
+    private var lastDirectionCueAtMs    = 0L
     private var heartbeatNoCallUiChecks = 0
     private var lastTimerNoControlsDiagMs = 0L
 
@@ -199,6 +200,7 @@ class WhatsAppCallAccessibilityService : AccessibilityService() {
                     isCallActive = false
                     activePackage = null
                     detectedCallType = CallLog.Calls.OUTGOING_TYPE
+                    lastDirectionCueAtMs = 0L
                 }
             }
 
@@ -301,19 +303,32 @@ class WhatsAppCallAccessibilityService : AccessibilityService() {
         heartbeatNoCallUiChecks = 0
         activePackage = null
         detectedCallType = CallLog.Calls.OUTGOING_TYPE
+        lastDirectionCueAtMs = 0L
     }
 
     private fun updateDetectedCallDirection(root: AccessibilityNodeInfo) {
         if (isCallActive) return
+        val now = System.currentTimeMillis()
         when (detectCallDirectionInTree(root)) {
             CallLog.Calls.INCOMING_TYPE -> {
                 if (detectedCallType != CallLog.Calls.INCOMING_TYPE) {
                     Log.i(TAG, "Detected pre-connect INCOMING WhatsApp call cues")
                 }
                 detectedCallType = CallLog.Calls.INCOMING_TYPE
+                lastDirectionCueAtMs = now
             }
             CallLog.Calls.OUTGOING_TYPE -> {
                 detectedCallType = CallLog.Calls.OUTGOING_TYPE
+                lastDirectionCueAtMs = now
+            }
+            else -> {
+                if (detectedCallType == CallLog.Calls.INCOMING_TYPE &&
+                    lastDirectionCueAtMs > 0L &&
+                    (now - lastDirectionCueAtMs) > STALE_PRE_CONNECT_DIRECTION_TTL_MS
+                ) {
+                    detectedCallType = CallLog.Calls.OUTGOING_TYPE
+                    lastDirectionCueAtMs = 0L
+                }
             }
         }
     }
@@ -560,6 +575,9 @@ class WhatsAppCallAccessibilityService : AccessibilityService() {
         /** Cooldown for persisting "Timer seen, controls=false" diagnostic events. */
         private const val TIMER_NO_CONTROLS_DIAG_COOLDOWN_MS = 5_000L
 
+        /** Expire unanswered/missed pre-connect INCOMING cues so later outgoing calls cannot inherit them. */
+        private const val STALE_PRE_CONNECT_DIRECTION_TTL_MS = 45_000L
+
         /** Matches call timer strings like "0:42", "1:05", "12:34", "1:23:45". */
         private val TIMER_REGEX = Regex("""^\d{1,2}:\d{2}(:\d{2})?$""")
 
@@ -584,18 +602,26 @@ class WhatsAppCallAccessibilityService : AccessibilityService() {
             "speaker", "bluetooth", "audio_route", "call_controls", "voip_call"
         )
 
-        /** Case-insensitive incoming call banner/prompt substrings across WhatsApp & W4B builds. */
+        /** Case-insensitive unambiguous incoming call banner/prompt substrings across WhatsApp & W4B builds. */
         private val INCOMING_CALL_PHRASES = listOf(
             "incoming voice call",
             "incoming video call",
+            "incoming call",
+            "swipe up to accept",
+            "swipe to answer"
+        )
+
+        /** Generic WhatsApp/W4B call labels displayed on both outgoing and incoming calls (never force direction). */
+        private val GENERIC_CALL_HEADER_PHRASES = listOf(
             "whatsapp voice call",
             "whatsapp video call",
             "whatsapp business voice call",
-            "whatsapp business video call",
-            "swipe up to accept"
+            "whatsapp business video call"
         )
 
         private val INCOMING_ACTION_REGEX = Regex("""\b(answer|accept|decline)\b""", RegexOption.IGNORE_CASE)
+        private val INCOMING_VIEW_ID_TOKENS = listOf("accept_call", "answer_call", "decline_call", "reject_call", "incoming_call")
+        private val OUTGOING_CALLING_CUE_REGEX = Regex("""\bcalling\b""", RegexOption.IGNORE_CASE)
         private val OUTGOING_CUE_REGEX = Regex("""\b(calling|ringing)\b""", RegexOption.IGNORE_CASE)
 
         internal fun classifyCallDirectionText(
@@ -606,37 +632,73 @@ class WhatsAppCallAccessibilityService : AccessibilityService() {
                 text?.toString()?.trim()?.takeIf { it.isNotEmpty() },
                 contentDesc?.toString()?.trim()?.takeIf { it.isNotEmpty() }
             )
-            var matchedOutgoing = false
+            var sawIncomingPhrase = false
+            var sawIncomingAction = false
+            var sawCalling = false
+            var sawRinging = false
+
             for (raw in candidates) {
                 val lower = raw.lowercase()
-                if (INCOMING_CALL_PHRASES.any { lower.contains(it) }) {
-                    return CallLog.Calls.INCOMING_TYPE
+                if (lower.length <= 120 && INCOMING_CALL_PHRASES.any { lower.contains(it) }) {
+                    sawIncomingPhrase = true
                 }
-                if (lower != "no answer" && INCOMING_ACTION_REGEX.containsMatchIn(lower)) {
-                    return CallLog.Calls.INCOMING_TYPE
+                if (lower != "no answer" && lower.length <= 32 && INCOMING_ACTION_REGEX.containsMatchIn(lower)) {
+                    sawIncomingAction = true
                 }
-                if (OUTGOING_CUE_REGEX.containsMatchIn(lower)) {
-                    matchedOutgoing = true
+                if (lower.length <= 32 && OUTGOING_CALLING_CUE_REGEX.containsMatchIn(lower)) {
+                    sawCalling = true
+                } else if (lower.length <= 32 && OUTGOING_CUE_REGEX.containsMatchIn(lower)) {
+                    sawRinging = true
                 }
             }
-            return if (matchedOutgoing) CallLog.Calls.OUTGOING_TYPE else null
+
+            if (sawCalling && !sawIncomingAction && !sawIncomingPhrase) {
+                return CallLog.Calls.OUTGOING_TYPE
+            }
+            if (sawIncomingPhrase || sawIncomingAction) {
+                return CallLog.Calls.INCOMING_TYPE
+            }
+            if (sawCalling || sawRinging) {
+                return CallLog.Calls.OUTGOING_TYPE
+            }
+            return null
         }
 
         internal fun detectCallDirectionInTree(root: AccessibilityNodeInfo): Int? {
-            var sawOutgoing = false
+            var sawIncoming = false
+            var sawCalling = false
+            var sawRinging = false
             val queue = ArrayDeque<AccessibilityNodeInfo>()
             queue.add(root)
             while (queue.isNotEmpty()) {
                 val node = queue.removeFirst()
+                val viewIdLower = node.viewIdResourceName?.lowercase() ?: ""
+                if (INCOMING_VIEW_ID_TOKENS.any { viewIdLower.contains(it) }) {
+                    sawIncoming = true
+                }
+                val textStr = node.text?.toString()?.trim().orEmpty()
+                val descStr = node.contentDescription?.toString()?.trim().orEmpty()
                 when (classifyCallDirectionText(node.text, node.contentDescription)) {
-                    CallLog.Calls.INCOMING_TYPE -> return CallLog.Calls.INCOMING_TYPE
-                    CallLog.Calls.OUTGOING_TYPE -> sawOutgoing = true
+                    CallLog.Calls.INCOMING_TYPE -> sawIncoming = true
+                    CallLog.Calls.OUTGOING_TYPE -> {
+                        val isExplicitCalling = (textStr.length <= 32 && OUTGOING_CALLING_CUE_REGEX.containsMatchIn(textStr)) ||
+                            (descStr.length <= 32 && OUTGOING_CALLING_CUE_REGEX.containsMatchIn(descStr))
+                        if (isExplicitCalling) {
+                            sawCalling = true
+                        } else {
+                            sawRinging = true
+                        }
+                    }
                 }
                 for (i in 0 until node.childCount) {
                     node.getChild(i)?.let { queue.add(it) }
                 }
             }
-            return if (sawOutgoing) CallLog.Calls.OUTGOING_TYPE else null
+            return when {
+                sawIncoming -> CallLog.Calls.INCOMING_TYPE
+                sawCalling || sawRinging -> CallLog.Calls.OUTGOING_TYPE
+                else -> null
+            }
         }
 
         internal fun findEndCallButtonInTree(root: AccessibilityNodeInfo): AccessibilityNodeInfo? =
@@ -765,7 +827,8 @@ class WhatsAppCallAccessibilityService : AccessibilityService() {
         private fun isStatusOrTimerText(trimmed: String): Boolean =
             trimmed.matches(TIMER_REGEX) ||
                 STATUS_LABELS.any { trimmed.contains(it, ignoreCase = true) } ||
-                INCOMING_CALL_PHRASES.any { trimmed.contains(it, ignoreCase = true) }
+                INCOMING_CALL_PHRASES.any { trimmed.contains(it, ignoreCase = true) } ||
+                GENERIC_CALL_HEADER_PHRASES.any { trimmed.contains(it, ignoreCase = true) }
 
         private fun hasRejectedUiKeyword(trimmed: String): Boolean {
             val lower = trimmed.lowercase()

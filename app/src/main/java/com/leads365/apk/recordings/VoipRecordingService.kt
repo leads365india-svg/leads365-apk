@@ -247,7 +247,7 @@ class VoipRecordingService : Service() {
                             val elapsedSec = ((System.currentTimeMillis() - startTimeMs) / 1000L)
                                 .toInt()
                                 .coerceAtLeast(1)
-                            Log.w(TAG, "Max VoIP recording size (45 MB) reached; stopping at ${elapsedSec}s")
+                            Log.w(TAG, "Max VoIP recording size (195 MB) reached; stopping at ${elapsedSec}s")
                             stopCaptureAndEnqueue(elapsedSec)
                         }
                     }
@@ -550,8 +550,8 @@ class VoipRecordingService : Service() {
         const val SILENCE_CHECK_DELAY_MS  = 1_500L
         const val AUDIO_SAMPLING_RATE     = 44_100
         const val AUDIO_ENCODING_BITRATE  = 64_000
-        const val MAX_FILE_SIZE_BYTES     = 45L * 1024L * 1024L
-        const val MAX_RECORDING_DURATION_SEC = 45 * 60
+        const val MAX_FILE_SIZE_BYTES     = 195L * 1024L * 1024L
+        const val MAX_RECORDING_DURATION_SEC = 120 * 60
 
         internal val AUDIO_SOURCE_PRIORITY = listOf(
             MediaRecorder.AudioSource.VOICE_RECOGNITION,

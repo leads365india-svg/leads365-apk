@@ -179,7 +179,14 @@ class RecordingUploadWorker(
             }
         }
 
-        // 5. Update status to UPLOADING and resolve latest task metadata (with canonical leadId)
+        // 5. Promote long upload to DATA_SYNC foreground service to bypass WorkManager's 10-minute cap
+        try {
+            setForeground(getForegroundInfo())
+        } catch (e: Throwable) {
+            Log.w(TAG, "Proceeding without foreground promotion for upload task ${task.id}: ${e.message}")
+        }
+
+        // Update status to UPLOADING and resolve latest task metadata (with canonical leadId)
         val currentTask = (uploadQueueRepository.getTaskById(task.id) as? AppResult.Success)?.data ?: task
         uploadQueueRepository.updateStatus(task.id, UploadTaskEntity.STATE_UPLOADING)
         showNotification(applicationContext, task.fileName, "Uploading call recording...")

@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.provider.CallLog
 import android.util.Log
 import androidx.core.content.FileProvider
 import androidx.lifecycle.ViewModel
@@ -169,8 +170,9 @@ class CallsViewModel @Inject constructor(
     val unlinkedCount: StateFlow<Int> = allCallRecords.map { items -> items.count { it.isUnlinkedInbound } }
         .stateIn(viewModelScope, SharingStarted.Eagerly, 0)
 
-    val leadCount: StateFlow<Int> = allCallRecords.map { items -> items.count { !it.isUnlinkedInbound } }
-        .stateIn(viewModelScope, SharingStarted.Eagerly, 0)
+    val leadCount: StateFlow<Int> = allCallRecords.map { items ->
+        items.count { it.call != null && it.call.isLeadCall && !it.call.leadId.isNullOrBlank() }
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, 0)
 
     // Raw calls list
     val calls: StateFlow<List<CallEntity>> = callRepository.getAllCallsFlow()
@@ -303,13 +305,17 @@ class CallsViewModel @Inject constructor(
                 val fileSize = call.recordingFileSizeBytes ?: task?.fileSizeBytes
                 val uri = call.recordingUri ?: task?.localFileUri
                 val isUnlinked = !call.isLeadCall || call.leadId.isNullOrBlank()
+                val isInboundCallType = call.callType == CallLog.Calls.INCOMING_TYPE ||
+                    call.callType == CallLog.Calls.MISSED_TYPE ||
+                    call.callType == CallLog.Calls.REJECTED_TYPE
+                val isUnlinkedInbound = isUnlinked && isInboundCallType
 
                 val isCloud = call.recordingOrigin == "ai_receptionist"
                 CallRecordUiModel(
                     id = call.id,
                     call = call,
                     uploadTask = task,
-                    isUnlinkedInbound = isUnlinked,
+                    isUnlinkedInbound = isUnlinkedInbound,
                     hasRecording = hasRec,
                     recordingFileName = fileName,
                     recordingFileSizeBytes = fileSize,
@@ -357,7 +363,9 @@ class CallsViewModel @Inject constructor(
                     val matchedWithAudio = callRecords.filter { it.hasRecording }
                     matchedWithAudio + unmatchedCandidates
                 }
-                CallFilterTab.LEAD_CALLS -> callRecords.filter { !it.isUnlinkedInbound }
+                CallFilterTab.LEAD_CALLS -> callRecords.filter {
+                    it.call != null && it.call.isLeadCall && !it.call.leadId.isNullOrBlank()
+                }
                 CallFilterTab.UNLINKED -> callRecords.filter { it.isUnlinkedInbound }
             }
         }
