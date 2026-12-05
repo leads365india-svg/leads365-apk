@@ -420,6 +420,28 @@ class Phase13DatabaseEncryptionAndMigrationTest {
             }
         }
         v8Helper.close()
+
+        // 3. Upgrade 8 -> 9 using real Leads365Database.MIGRATION_8_9
+        val v9Helper = factory.create(
+            SupportSQLiteOpenHelper.Configuration.builder(context)
+                .name(migDbName)
+                .callback(object : SupportSQLiteOpenHelper.Callback(9) {
+                    override fun onCreate(db: SupportSQLiteDatabase) {}
+                    override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) {
+                        assertEquals(8, oldVersion)
+                        assertEquals(9, newVersion)
+                        Leads365Database.MIGRATION_8_9.migrate(db)
+                    }
+                })
+                .build()
+        )
+        v9Helper.writableDatabase.use { db ->
+            db.query("SELECT id, nextRetryAtEpochMs FROM upload_tasks WHERE id = 'task_v7'").use { c ->
+                assertTrue(c.moveToFirst())
+                assertEquals(0L, c.getLong(1))
+            }
+        }
+        v9Helper.close()
         dbFile.delete()
     }
 }

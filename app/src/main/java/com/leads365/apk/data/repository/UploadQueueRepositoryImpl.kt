@@ -86,6 +86,28 @@ class UploadQueueRepositoryImpl @Inject constructor(
         }
     }
 
+    override suspend fun scheduleRateLimitCooldown(
+        id: String,
+        nextRetryAtEpochMs: Long,
+        error: String?
+    ): AppResult<Unit> = withContext(ioDispatcher) {
+        try {
+            uploadTaskDao.scheduleRateLimitCooldown(id, nextRetryAtEpochMs, error, System.currentTimeMillis())
+            AppResult.Success(Unit)
+        } catch (e: Exception) {
+            AppResult.Failure(AppError.StorageError("Failed to schedule rate-limit cooldown for task $id: ${e.message}", e))
+        }
+    }
+
+    override suspend fun resetRetryState(id: String, status: String): AppResult<Unit> = withContext(ioDispatcher) {
+        try {
+            uploadTaskDao.resetRetryState(id, status, System.currentTimeMillis())
+            AppResult.Success(Unit)
+        } catch (e: Exception) {
+            AppResult.Failure(AppError.StorageError("Failed to reset retry state for task $id: ${e.message}", e))
+        }
+    }
+
     override suspend fun deleteTaskById(id: String): AppResult<Unit> = withContext(ioDispatcher) {
         try {
             uploadTaskDao.deleteById(id)

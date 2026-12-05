@@ -30,7 +30,8 @@ data class UploadTaskEntity(
     val createdAtEpochMs: Long = System.currentTimeMillis(),
     val updatedAtEpochMs: Long = System.currentTimeMillis(),
     val tenantId: String? = null,
-    val workspaceId: String? = null
+    val workspaceId: String? = null,
+    val nextRetryAtEpochMs: Long = 0L
 ) {
     companion object {
         const val STATUS_PENDING = "PENDING"

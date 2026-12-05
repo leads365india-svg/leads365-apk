@@ -64,7 +64,7 @@ class UploadStatusViewModel @Inject constructor(
 
     fun retryTask(task: UploadTaskEntity) {
         viewModelScope.launch {
-            uploadQueueRepository.updateStatus(task.id, UploadTaskEntity.STATUS_PENDING, null)
+            uploadQueueRepository.resetRetryState(task.id, UploadTaskEntity.STATUS_PENDING)
             RecordingUploadWorker.enqueueUniqueUpload(
                 context = context,
                 taskId = task.id,

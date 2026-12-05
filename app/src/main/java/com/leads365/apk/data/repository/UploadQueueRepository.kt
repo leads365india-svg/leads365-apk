@@ -14,6 +14,8 @@ interface UploadQueueRepository {
     suspend fun getTaskByLocalFileUri(uri: String): AppResult<UploadTaskEntity?> = AppResult.Success(null)
     suspend fun updateStatus(id: String, status: String, error: String? = null): AppResult<Unit>
     suspend fun incrementRetry(id: String, error: String): AppResult<Unit>
+    suspend fun scheduleRateLimitCooldown(id: String, nextRetryAtEpochMs: Long, error: String?): AppResult<Unit> = AppResult.Success(Unit)
+    suspend fun resetRetryState(id: String, status: String = UploadTaskEntity.STATUS_PENDING): AppResult<Unit> = updateStatus(id, status, null)
     suspend fun deleteTaskById(id: String): AppResult<Unit>
     suspend fun clearCompleted(): AppResult<Unit>
     suspend fun cleanExpiredTerminalTasks(retentionPeriodMs: Long = 7 * 24 * 60 * 60 * 1000L): AppResult<Int> = AppResult.Success(0)

@@ -76,6 +76,16 @@ open class WorkManagerScheduler(
         callId: String?,
         policy: ExistingWorkPolicy
     ) {
+        scheduleUploadTask(taskId, fileUri, callId, policy, 0L)
+    }
+
+    open fun scheduleUploadTask(
+        taskId: String,
+        fileUri: String,
+        callId: String?,
+        policy: ExistingWorkPolicy,
+        initialDelaySeconds: Long = 0L
+    ) {
         val prefs = context.getSharedPreferences(RecordingUploadWorker.PREFS_NAME, Context.MODE_PRIVATE)
         val wifiOnly = prefs.getBoolean(RecordingUploadWorker.PREF_UPLOAD_WIFI_ONLY, false)
         // Use NetworkType.CONNECTED so WorkManager is not blocked by metered Wi-Fi / hotspots.
@@ -88,12 +98,11 @@ open class WorkManagerScheduler(
 
         val resolvedCallId = if (!callId.isNullOrBlank()) callId else taskId
 
-        val uploadRequest = OneTimeWorkRequestBuilder<RecordingUploadWorker>()
-            .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+        val builder = OneTimeWorkRequestBuilder<RecordingUploadWorker>()
             .setConstraints(constraints)
             .setBackoffCriteria(
                 androidx.work.BackoffPolicy.EXPONENTIAL,
-                15,
+                30,
                 TimeUnit.SECONDS
             )
             .setInputData(
@@ -105,13 +114,18 @@ open class WorkManagerScheduler(
             )
             .addTag("recording_upload")
             .addTag("task_$taskId")
-            .build()
+
+        if (initialDelaySeconds > 0L) {
+            builder.setInitialDelay(initialDelaySeconds, TimeUnit.SECONDS)
+        } else {
+            builder.setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+        }
 
         // Enqueue with configured policy (KEEP for normal scheduling, REPLACE when constraints/settings change)
         workManager.enqueueUniqueWork(
             "${RecordingUploadWorker.WORK_NAME_PREFIX}$resolvedCallId",
             policy,
-            uploadRequest
+            builder.build()
         )
     }
 
@@ -179,12 +193,20 @@ open class WorkManagerScheduler(
         } as? AppResult.Success)?.data.orEmpty()
         val allToResume = (pending + retryWait).distinctBy { it.id }
 
+        val nowEpochMs = System.currentTimeMillis()
         for (task in allToResume) {
-            if (policy == ExistingWorkPolicy.KEEP) {
-                scheduleUploadTask(task.id, task.localFileUri, task.callId)
+            val remainingDelaySec = if (task.nextRetryAtEpochMs > nowEpochMs) {
+                ((task.nextRetryAtEpochMs - nowEpochMs + 999L) / 1000L).coerceAtLeast(1L)
             } else {
-                scheduleUploadTask(task.id, task.localFileUri, task.callId, policy = policy)
+                0L
             }
+            scheduleUploadTask(
+                taskId = task.id,
+                fileUri = task.localFileUri,
+                callId = task.callId,
+                policy = policy,
+                initialDelaySeconds = remainingDelaySec
+            )
             resumedCount++
         }
 

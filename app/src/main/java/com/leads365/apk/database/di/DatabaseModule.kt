@@ -61,7 +61,8 @@ object DatabaseModule {
                 Leads365Database.MIGRATION_4_5,
                 Leads365Database.MIGRATION_5_6,
                 Leads365Database.MIGRATION_6_7,
-                Leads365Database.MIGRATION_7_8
+                Leads365Database.MIGRATION_7_8,
+                Leads365Database.MIGRATION_8_9
             )
             .build()
     }

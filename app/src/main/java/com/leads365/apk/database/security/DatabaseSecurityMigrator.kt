@@ -151,7 +151,8 @@ object DatabaseSecurityMigrator {
                     Leads365Database.MIGRATION_4_5,
                     Leads365Database.MIGRATION_5_6,
                     Leads365Database.MIGRATION_6_7,
-                    Leads365Database.MIGRATION_7_8
+                    Leads365Database.MIGRATION_7_8,
+                    Leads365Database.MIGRATION_8_9
                 )
                 .allowMainThreadQueries()
 
@@ -374,6 +375,7 @@ object DatabaseSecurityMigrator {
             val updatedIdx = cursor.getColumnIndex("updatedAtEpochMs")
             val tenantIdx = cursor.getColumnIndex("tenantId")
             val wsIdx = cursor.getColumnIndex("workspaceId")
+            val nextRetryIdx = cursor.getColumnIndex("nextRetryAtEpochMs")
 
             while (cursor.moveToNext()) {
                 list.add(
@@ -392,7 +394,8 @@ object DatabaseSecurityMigrator {
                         createdAtEpochMs = cursor.getLong(createdIdx),
                         updatedAtEpochMs = cursor.getLong(updatedIdx),
                         tenantId = if (tenantIdx != -1 && !cursor.isNull(tenantIdx)) cursor.getString(tenantIdx) else null,
-                        workspaceId = if (wsIdx != -1 && !cursor.isNull(wsIdx)) cursor.getString(wsIdx) else null
+                        workspaceId = if (wsIdx != -1 && !cursor.isNull(wsIdx)) cursor.getString(wsIdx) else null,
+                        nextRetryAtEpochMs = if (nextRetryIdx != -1 && !cursor.isNull(nextRetryIdx)) cursor.getLong(nextRetryIdx) else 0L
                     )
                 )
             }

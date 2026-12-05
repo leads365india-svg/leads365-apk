@@ -219,7 +219,7 @@ class CallsViewModel @Inject constructor(
         }
 
         if (task != null) {
-            uploadQueueRepository.updateStatus(task.id, UploadTaskEntity.STATUS_PENDING, null)
+            uploadQueueRepository.resetRetryState(task.id, UploadTaskEntity.STATUS_PENDING)
             RecordingUploadWorker.enqueueUniqueUpload(
                 context = context,
                 taskId = task.id,
@@ -236,7 +236,7 @@ class CallsViewModel @Inject constructor(
     }
 
     suspend fun executeRetryUpload(task: UploadTaskEntity) {
-        uploadQueueRepository.updateStatus(task.id, UploadTaskEntity.STATUS_PENDING, null)
+        uploadQueueRepository.resetRetryState(task.id, UploadTaskEntity.STATUS_PENDING)
         RecordingUploadWorker.enqueueUniqueUpload(
             context = context,
             taskId = task.id,

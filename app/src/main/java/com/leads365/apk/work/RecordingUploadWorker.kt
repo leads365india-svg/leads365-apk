@@ -127,13 +127,34 @@ class RecordingUploadWorker(
             return@withContext Result.retry()
         }
 
-        // 3. Check if already uploaded
+        // 3. Check terminal status and rate-limit cooldown gate BEFORE touching network or call reporting
         if (task.status == UploadTaskEntity.STATE_UPLOADED || task.status == UploadTaskEntity.STATUS_COMPLETED) {
             Log.i(TAG, "Task ${task.id} is already in UPLOADED status. Skipping duplicate upload.")
             return@withContext Result.success()
         }
+        if (task.status in TERMINAL_NON_RETRYABLE_STATUSES) {
+            Log.i(TAG, "Task ${task.id} is in terminal status ${task.status}. Skipping upload.")
+            return@withContext Result.failure()
+        }
 
-        // 3. Wi-Fi Only Preference Check
+        val nowEpochMs = System.currentTimeMillis()
+        if (task.nextRetryAtEpochMs > nowEpochMs) {
+            val remainingSec = ((task.nextRetryAtEpochMs - nowEpochMs + 999L) / 1000L).coerceAtLeast(1L)
+            Log.i(
+                TAG,
+                "Rate-limit cooldown active for task ${task.id} (${remainingSec}s remaining). Deferring without incrementing attempts."
+            )
+            if (task.status != UploadTaskEntity.STATE_RETRY_WAIT) {
+                uploadQueueRepository.scheduleRateLimitCooldown(
+                    task.id,
+                    task.nextRetryAtEpochMs,
+                    task.lastError ?: "Rate limit cooldown active (${remainingSec}s remaining)"
+                )
+            }
+            return@withContext Result.retry()
+        }
+
+        // 3b. Wi-Fi Only Preference Check
         val prefs = applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val wifiOnly = prefs.getBoolean(PREF_UPLOAD_WIFI_ONLY, false)
         if (wifiOnly && !isWifiConnected(applicationContext)) {
@@ -154,8 +175,16 @@ class RecordingUploadWorker(
                 if (reportResult is AppResult.Failure) {
                     val errorMsg = reportResult.error.message ?: "Failed to report call to backend before recording upload"
                     Log.w(TAG, "Call pre-upload report failed for $targetCallId: $errorMsg")
+                    if (reportResult.error is com.leads365.apk.core.AppError.RateLimitError) {
+                        return@withContext handleTransientUploadFailure(
+                            uploadQueueRepository = uploadQueueRepository,
+                            task = task,
+                            reason = errorMsg,
+                            retryAfterSeconds = reportResult.error.retryAfterSeconds
+                                ?: RecordingUploadManager.DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS
+                        )
+                    }
                     val isTransient = reportResult.error is com.leads365.apk.core.AppError.NetworkError ||
-                            reportResult.error is com.leads365.apk.core.AppError.RateLimitError ||
                             reportResult.error is com.leads365.apk.core.AppError.AuthError ||
                             (reportResult.error is com.leads365.apk.core.AppError.NetworkError && (reportResult.error.httpCode ?: 0) >= 500) ||
                             reportResult.error.cause is java.io.IOException ||
@@ -211,23 +240,29 @@ class RecordingUploadWorker(
             }
             is UploadExecutionResult.RetryableFailure -> {
                 Log.w(TAG, "Upload retryable failure for task ${task.id}: ${result.reason} (attempt=$runAttemptCount)")
-                uploadQueueRepository.updateStatus(
-                    task.id,
-                    UploadTaskEntity.STATE_RETRY_WAIT,
-                    result.reason
+                val rateLimitRetryAfter = if (result.statusCode == 429) {
+                    result.retryAfterSeconds ?: RecordingUploadManager.DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS
+                } else {
+                    null
+                }
+                handleTransientUploadFailure(
+                    uploadQueueRepository = uploadQueueRepository,
+                    task = currentTask,
+                    reason = result.reason,
+                    retryAfterSeconds = rateLimitRetryAfter
                 )
-                uploadQueueRepository.incrementRetry(task.id, result.reason)
-                showNotification(applicationContext, task.fileName, "Upload paused: ${result.reason}")
-                Result.retry()
             }
             is UploadExecutionResult.RejectedByServer -> {
                 Log.e(TAG, "Upload rejected by server for task ${task.id}: HTTP ${result.statusCode} - ${result.reason}")
                 val is5xx = result.statusCode in 500..599
                 if (is5xx) {
                     Log.w(TAG, "Server error (${result.statusCode}) treated as transient retryable failure")
-                    uploadQueueRepository.updateStatus(task.id, UploadTaskEntity.STATE_RETRY_WAIT, result.reason)
-                    uploadQueueRepository.incrementRetry(task.id, result.reason)
-                    Result.retry()
+                    handleTransientUploadFailure(
+                        uploadQueueRepository = uploadQueueRepository,
+                        task = currentTask,
+                        reason = result.reason,
+                        retryAfterSeconds = null
+                    )
                 } else {
                     val targetState = if (result.reason.contains("DNR", ignoreCase = true)) {
                         UploadTaskEntity.STATE_SKIPPED_DNR
@@ -245,9 +280,12 @@ class RecordingUploadWorker(
 
                 if (isTransient) {
                     Log.w(TAG, "Permanent failure with transient reason (${result.reason}) treated as retryable")
-                    uploadQueueRepository.updateStatus(task.id, UploadTaskEntity.STATE_RETRY_WAIT, result.reason)
-                    uploadQueueRepository.incrementRetry(task.id, result.reason)
-                    Result.retry()
+                    handleTransientUploadFailure(
+                        uploadQueueRepository = uploadQueueRepository,
+                        task = currentTask,
+                        reason = result.reason,
+                        retryAfterSeconds = null
+                    )
                 } else {
                     uploadQueueRepository.updateStatus(
                         task.id,
@@ -270,6 +308,40 @@ class RecordingUploadWorker(
                 )
                 Result.failure()
             }
+        }
+    }
+
+    private suspend fun handleTransientUploadFailure(
+        uploadQueueRepository: UploadQueueRepository,
+        task: UploadTaskEntity,
+        reason: String,
+        retryAfterSeconds: Long?
+    ): Result {
+        if (retryAfterSeconds != null) {
+            val cooldownSec = retryAfterSeconds.coerceIn(
+                RecordingUploadManager.MIN_RATE_LIMIT_COOLDOWN_SECONDS,
+                RecordingUploadManager.MAX_RATE_LIMIT_COOLDOWN_SECONDS
+            )
+            val nextRetryAt = System.currentTimeMillis() + cooldownSec * 1000L
+            uploadQueueRepository.scheduleRateLimitCooldown(task.id, nextRetryAt, reason)
+            showNotification(applicationContext, task.fileName, "Rate limit cooldown (${cooldownSec}s): upload paused")
+            return Result.retry()
+        }
+
+        uploadQueueRepository.incrementRetry(task.id, reason)
+        val nextAttemptCount = task.retryCount + 1
+        return if (nextAttemptCount >= task.maxRetries) {
+            uploadQueueRepository.updateStatus(
+                task.id,
+                UploadTaskEntity.STATE_FAILED_PERMANENT,
+                "Max retry attempts reached (${task.maxRetries}): $reason"
+            )
+            showNotification(applicationContext, task.fileName, "Upload paused after max retries")
+            Result.failure()
+        } else {
+            uploadQueueRepository.updateStatus(task.id, UploadTaskEntity.STATE_RETRY_WAIT, reason)
+            showNotification(applicationContext, task.fileName, "Upload paused: $reason")
+            Result.retry()
         }
     }
 
@@ -337,6 +409,15 @@ class RecordingUploadWorker(
         const val PREF_UPLOAD_WIFI_ONLY = "pref_upload_wifi_only"
         const val NOTIFICATION_CHANNEL_ID = "channel_recording_uploads"
         const val NOTIFICATION_ID = 2001
+        private const val BACKOFF_INITIAL_SECONDS = 30L
+        private val TERMINAL_NON_RETRYABLE_STATUSES = setOf(
+            UploadTaskEntity.STATE_FAILED_PERMANENT,
+            UploadTaskEntity.STATE_REJECTED_BY_SERVER,
+            UploadTaskEntity.STATE_SKIPPED_DNR,
+            UploadTaskEntity.STATE_SKIPPED_NOT_LEAD,
+            UploadTaskEntity.STATUS_CANCELLED,
+            UploadTaskEntity.STATE_TENANT_MISMATCH
+        )
 
         internal fun isTransientFailure(statusCode: Int?, reason: String): Boolean {
             if (statusCode == 413) return false
@@ -389,7 +470,8 @@ class RecordingUploadWorker(
             taskId: String,
             callId: String?,
             wifiOnly: Boolean? = null,
-            policy: ExistingWorkPolicy = ExistingWorkPolicy.REPLACE
+            policy: ExistingWorkPolicy = ExistingWorkPolicy.KEEP,
+            initialDelaySeconds: Long = 0L
         ) {
             val resolvedCallId = if (!callId.isNullOrBlank()) callId else taskId
             // WorkManager uses CONNECTED so metered Wi-Fi / hotspots are never blocked by the OS scheduler.
@@ -398,22 +480,29 @@ class RecordingUploadWorker(
                 .setRequiredNetworkType(NetworkType.CONNECTED)
                 .build()
 
-            val request = OneTimeWorkRequestBuilder<RecordingUploadWorker>()
-                .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+            val builder = OneTimeWorkRequestBuilder<RecordingUploadWorker>()
                 .setConstraints(constraints)
-                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15, TimeUnit.SECONDS)
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, BACKOFF_INITIAL_SECONDS, TimeUnit.SECONDS)
+                .addTag("recording_upload")
+                .addTag("task_$taskId")
                 .setInputData(
                     workDataOf(
                         KEY_TASK_ID to taskId,
                         KEY_CALL_ID to resolvedCallId
                     )
                 )
-                .build()
+
+            // WorkManager forbids combining setExpedited with setInitialDelay.
+            if (initialDelaySeconds > 0L) {
+                builder.setInitialDelay(initialDelaySeconds, TimeUnit.SECONDS)
+            } else {
+                builder.setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+            }
 
             WorkManager.getInstance(context).enqueueUniqueWork(
                 WORK_NAME_PREFIX + resolvedCallId,
                 policy,
-                request
+                builder.build()
             )
         }
     }

@@ -424,13 +424,23 @@ class CallRepositoryImpl(
                     taskTenantMatches &&
                     task.status != UploadTaskEntity.STATE_UPLOADED &&
                     task.status != UploadTaskEntity.STATUS_COMPLETED &&
+                    task.status != UploadTaskEntity.STATE_FAILED_PERMANENT &&
+                    task.status != UploadTaskEntity.STATE_REJECTED_BY_SERVER &&
+                    task.status != UploadTaskEntity.STATE_SKIPPED_DNR &&
                     task.status != UploadTaskEntity.STATE_TENANT_MISMATCH
                 ) {
                     if (!serverLeadId.isNullOrBlank()) {
                         uploadTaskDao.updateLeadIdForCall(call.id, serverLeadId)
                         uploadTaskDao.updateLeadIdForCall(call.clientCallId, serverLeadId)
                     }
-                    RecordingUploadWorker.enqueueUniqueUpload(context, task.id, call.clientCallId)
+                    val remainingDelaySec = ((task.nextRetryAtEpochMs - System.currentTimeMillis() + 999L) / 1000L).coerceAtLeast(0L)
+                    RecordingUploadWorker.enqueueUniqueUpload(
+                        context = context,
+                        taskId = task.id,
+                        callId = call.clientCallId,
+                        policy = androidx.work.ExistingWorkPolicy.KEEP,
+                        initialDelaySeconds = remainingDelaySec
+                    )
                     Log.i(TAG, "Triggered RecordingUploadWorker for call ${call.clientCallId} with task ${task.id}")
                 }
             } catch (e: Exception) {
@@ -445,6 +455,12 @@ class CallRepositoryImpl(
         return when (err) {
             is HttpException -> {
                 val code = err.code()
+                if (code == 429) {
+                    val retryAfterSec = err.response()?.headers()?.get("Retry-After")?.trim()?.toLongOrNull()?.coerceIn(15L, 900L) ?: 60L
+                    val errorMsg = "Rate limit hit (HTTP 429) reporting call. Retry in ${retryAfterSec}s"
+                    callDao.updateSyncStatus(targetCall.id, "PENDING", errorMsg)
+                    return AppResult.Failure(AppError.RateLimitError(errorMsg, retryAfterSeconds = retryAfterSec, cause = err))
+                }
                 val errorMsg = "Server error $code: ${err.message()}"
                 callDao.updateSyncStatus(targetCall.id, "FAILED", errorMsg)
                 AppResult.Failure(AppError.NetworkError(errorMsg, httpCode = code, cause = err))
@@ -679,14 +695,25 @@ class CallRepositoryImpl(
                     ?: uploadTaskDao?.getByCallId(call.id)
 
                 if (existingTask != null) {
-                    // If upload task exists and is not yet completed/uploaded, queue upload
+                    // If upload task exists and is not yet completed/terminal, queue upload without resetting backoff
                     val isTerminal = existingTask.status in listOf(
                         UploadTaskEntity.STATE_UPLOADED,
-                        UploadTaskEntity.STATUS_COMPLETED
+                        UploadTaskEntity.STATUS_COMPLETED,
+                        UploadTaskEntity.STATE_FAILED_PERMANENT,
+                        UploadTaskEntity.STATE_REJECTED_BY_SERVER,
+                        UploadTaskEntity.STATE_SKIPPED_DNR,
+                        UploadTaskEntity.STATE_TENANT_MISMATCH
                     )
                     if (!isTerminal && context != null) {
                         try {
-                            RecordingUploadWorker.enqueueUniqueUpload(context, existingTask.id, call.clientCallId)
+                            val remainingDelaySec = ((existingTask.nextRetryAtEpochMs - System.currentTimeMillis() + 999L) / 1000L).coerceAtLeast(0L)
+                            RecordingUploadWorker.enqueueUniqueUpload(
+                                context = context,
+                                taskId = existingTask.id,
+                                callId = call.clientCallId,
+                                policy = androidx.work.ExistingWorkPolicy.KEEP,
+                                initialDelaySeconds = remainingDelaySec
+                            )
                         } catch (e: Exception) {
                             Log.w(TAG, "Failed to enqueue upload worker for reconciled call ${call.clientCallId}: ${e.message}")
                         }
@@ -869,10 +896,13 @@ class CallRepositoryImpl(
                             call.notes?.contains("incoming", ignoreCase = true) == true
                         if (isEligibleForUpload && context != null) {
                             try {
+                                val remainingDelaySec = ((finalTask.nextRetryAtEpochMs - System.currentTimeMillis() + 999L) / 1000L).coerceAtLeast(0L)
                                 RecordingUploadWorker.enqueueUniqueUpload(
                                     context = context,
                                     taskId = finalTask.id,
-                                    callId = call.clientCallId
+                                    callId = call.clientCallId,
+                                    policy = androidx.work.ExistingWorkPolicy.KEEP,
+                                    initialDelaySeconds = remainingDelaySec
                                 )
                             } catch (e: Exception) {
                                 Log.w(TAG, "Failed to enqueue RecordingUploadWorker for reconciled task: ${e.message}")

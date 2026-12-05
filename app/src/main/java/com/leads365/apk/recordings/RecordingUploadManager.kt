@@ -35,7 +35,8 @@ sealed class UploadExecutionResult {
 
     data class RetryableFailure(
         val statusCode: Int?,
-        val reason: String
+        val reason: String,
+        val retryAfterSeconds: Long? = null
     ) : UploadExecutionResult()
 
     data class PermanentFailure(
@@ -292,7 +293,13 @@ open class RecordingUploadManager @Inject constructor(
                         UploadExecutionResult.RejectedByServer(415, "Server rejected media type: $resolvedMime")
                     }
                     429 -> {
-                        UploadExecutionResult.RetryableFailure(429, "Rate limit hit (HTTP 429). Will retry with exponential backoff.")
+                        val retryAfterSec = parseRetryAfterSeconds(response.header("Retry-After"))
+                            ?: DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS
+                        UploadExecutionResult.RetryableFailure(
+                            statusCode = 429,
+                            reason = "Rate limit hit (HTTP 429). Pausing retries for ${retryAfterSec}s before exponential backoff.",
+                            retryAfterSeconds = retryAfterSec
+                        )
                     }
                     in 500..599 -> {
                         UploadExecutionResult.RetryableFailure(code, "Server error (HTTP $code). Will retry.")
@@ -323,6 +330,22 @@ open class RecordingUploadManager @Inject constructor(
             )
             val payload = JSONObject(String(decodedBytes, Charsets.UTF_8))
             payload.optString("tenantId", "").trim().ifEmpty { null }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    internal fun parseRetryAfterSeconds(headerValue: String?): Long? {
+        if (headerValue.isNullOrBlank()) return null
+        val trimmed = headerValue.trim()
+        trimmed.toLongOrNull()?.let { seconds ->
+            return seconds.coerceIn(MIN_RATE_LIMIT_COOLDOWN_SECONDS, MAX_RATE_LIMIT_COOLDOWN_SECONDS)
+        }
+        return try {
+            val format = java.text.SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss zzz", java.util.Locale.US)
+            val parsedDate = format.parse(trimmed) ?: return null
+            val deltaSeconds = ((parsedDate.time - System.currentTimeMillis()) + 999L) / 1000L
+            deltaSeconds.coerceIn(MIN_RATE_LIMIT_COOLDOWN_SECONDS, MAX_RATE_LIMIT_COOLDOWN_SECONDS)
         } catch (_: Exception) {
             null
         }
@@ -360,6 +383,9 @@ open class RecordingUploadManager @Inject constructor(
         internal const val UPLOAD_CONNECT_TIMEOUT_SEC = 45L
         internal const val UPLOAD_WRITE_TIMEOUT_MIN = 5L
         internal const val UPLOAD_READ_TIMEOUT_MIN = 5L
+        const val DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS = 60L
+        internal const val MIN_RATE_LIMIT_COOLDOWN_SECONDS = 15L
+        internal const val MAX_RATE_LIMIT_COOLDOWN_SECONDS = 900L
 
         val ALLOWED_MIME_TYPES = setOf(
             "audio/m4a",

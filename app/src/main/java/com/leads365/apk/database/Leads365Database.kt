@@ -21,7 +21,7 @@ import com.leads365.apk.database.entity.FollowUpEntity
         UploadTaskEntity::class,
         FollowUpEntity::class
     ],
-    version = 8,
+    version = 9,
     exportSchema = false
 )
 abstract class Leads365Database : RoomDatabase() {
@@ -141,6 +141,15 @@ abstract class Leads365Database : RoomDatabase() {
                 db.execSQL("CREATE INDEX IF NOT EXISTS index_leads_tenantId ON leads(tenantId)")
                 db.execSQL("CREATE INDEX IF NOT EXISTS index_upload_tasks_tenantId ON upload_tasks(tenantId)")
                 db.execSQL("CREATE INDEX IF NOT EXISTS index_upload_tasks_workspaceId ON upload_tasks(workspaceId)")
+            }
+        }
+
+        /**
+         * Migration from version 8 to version 9 adding rate-limit cooldown timestamp to upload_tasks
+         */
+        val MIGRATION_8_9 = object : Migration(8, 9) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE upload_tasks ADD COLUMN nextRetryAtEpochMs INTEGER NOT NULL DEFAULT 0")
             }
         }
     }

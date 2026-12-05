@@ -54,11 +54,13 @@ class Phase8UploadPipelineTest {
 
     private var mockResponseCode = 200
     private var mockResponseBody = """{"success":true,"recordingUrl":"/uploads/recordings/test.m4a"}"""
+    private var mockResponseHeaders: MutableMap<String, String> = mutableMapOf()
     private var lastCapturedRequest: Request? = null
     private var capturedRequestBodyBytes: ByteArray? = null
 
     @Before
     fun setup() {
+        mockResponseHeaders.clear()
         context = ApplicationProvider.getApplicationContext()
         database = Room.inMemoryDatabaseBuilder(context, Leads365Database::class.java)
             .allowMainThreadQueries()
@@ -102,13 +104,16 @@ class Phase8UploadPipelineTest {
                 capturedRequestBodyBytes = buffer.readByteArray()
             }
 
-            Response.Builder()
+            val builder = Response.Builder()
                 .request(request)
                 .protocol(Protocol.HTTP_1_1)
                 .code(mockResponseCode)
                 .message("Mock HTTP $mockResponseCode")
                 .body(mockResponseBody.toResponseBody("application/json".toMediaType()))
-                .build()
+            for ((k, v) in mockResponseHeaders) {
+                builder.header(k, v)
+            }
+            builder.build()
         }
 
         val client = OkHttpClient.Builder()
@@ -270,7 +275,53 @@ class Phase8UploadPipelineTest {
         val result = uploader.uploadRecording(task)
 
         assertTrue(result is UploadExecutionResult.RetryableFailure)
-        assertEquals(429, (result as UploadExecutionResult.RetryableFailure).statusCode)
+        val failure = result as UploadExecutionResult.RetryableFailure
+        assertEquals(429, failure.statusCode)
+        assertEquals(RecordingUploadManager.DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS, failure.retryAfterSeconds)
+    }
+
+    @Test(timeout = 10_000)
+    fun `rate limit 429 parses Retry-After header and cooldown does not inflate retryCount`() = runBlocking {
+        mockResponseCode = 429
+        mockResponseBody = """{"error":"Too many recording upload attempts."}"""
+        mockResponseHeaders["Retry-After"] = "90"
+
+        val uploader = createTestUploader()
+        val task = UploadTaskEntity(
+            id = "task_006_retry_after",
+            callId = "call_106_retry_after",
+            localFileUri = "content://media/audio/call_106.m4a",
+            fileName = "call_106.m4a",
+            fileSizeBytes = testAudioBytes.size.toLong(),
+            status = UploadTaskEntity.STATE_FILE_FOUND,
+            retryCount = 0,
+            maxRetries = 3
+        )
+        uploadQueueRepository.enqueueTask(task)
+
+        val result = uploader.uploadRecording(task)
+        assertTrue(result is UploadExecutionResult.RetryableFailure)
+        val retryable = result as UploadExecutionResult.RetryableFailure
+        assertEquals(429, retryable.statusCode)
+        assertEquals(90L, retryable.retryAfterSeconds)
+
+        // Cooldown scheduling must preserve retryCount (must NOT climb to 13/3 on 429 backoff)
+        val cooldownAt = System.currentTimeMillis() + (retryable.retryAfterSeconds!! * 1000L)
+        uploadQueueRepository.scheduleRateLimitCooldown(task.id, cooldownAt, retryable.reason)
+        uploadQueueRepository.scheduleRateLimitCooldown(task.id, cooldownAt + 30_000L, retryable.reason)
+
+        val cooledTask = (uploadQueueRepository.getTaskById(task.id) as AppResult.Success).data!!
+        assertEquals(UploadTaskEntity.STATE_RETRY_WAIT, cooledTask.status)
+        assertEquals(0, cooledTask.retryCount)
+        assertEquals(cooldownAt + 30_000L, cooledTask.nextRetryAtEpochMs)
+
+        // Manual retry resets cooldown and retryCount cleanly
+        uploadQueueRepository.incrementRetry(task.id, "Transient network reset")
+        uploadQueueRepository.resetRetryState(task.id)
+        val resetTask = (uploadQueueRepository.getTaskById(task.id) as AppResult.Success).data!!
+        assertEquals(UploadTaskEntity.STATUS_PENDING, resetTask.status)
+        assertEquals(0, resetTask.retryCount)
+        assertEquals(0L, resetTask.nextRetryAtEpochMs)
     }
 
     @Test(timeout = 10_000)

@@ -105,6 +105,21 @@ interface UploadTaskDao {
     @Query("UPDATE upload_tasks SET retryCount = retryCount + 1, lastError = :error, updatedAtEpochMs = :timestamp WHERE id = :id")
     suspend fun incrementRetry(id: String, error: String, timestamp: Long = System.currentTimeMillis())
 
+    @Query("UPDATE upload_tasks SET status = 'RETRY_WAIT', nextRetryAtEpochMs = :nextRetryAtEpochMs, lastError = :error, updatedAtEpochMs = :timestamp WHERE id = :id")
+    suspend fun scheduleRateLimitCooldown(
+        id: String,
+        nextRetryAtEpochMs: Long,
+        error: String?,
+        timestamp: Long = System.currentTimeMillis()
+    )
+
+    @Query("UPDATE upload_tasks SET status = :status, retryCount = 0, nextRetryAtEpochMs = 0, lastError = NULL, updatedAtEpochMs = :timestamp WHERE id = :id")
+    suspend fun resetRetryState(
+        id: String,
+        status: String = UploadTaskEntity.STATUS_PENDING,
+        timestamp: Long = System.currentTimeMillis()
+    )
+
     @Query("DELETE FROM upload_tasks WHERE id = :id")
     suspend fun deleteById(id: String): Int
 

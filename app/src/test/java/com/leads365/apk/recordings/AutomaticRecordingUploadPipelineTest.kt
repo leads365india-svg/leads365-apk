@@ -296,4 +296,50 @@ class AutomaticRecordingUploadPipelineTest {
         val badge = getBadgeAttributes(dnrTask, wifiOnly = false, isWifiConnected = true)
         assertEquals("DNR Skipped", badge.text)
     }
+
+    @Test
+    fun `test enqueueUniqueUpload defaults to KEEP and resume honors cooldown without crash`() = runBlocking {
+        val futureCooldown = System.currentTimeMillis() + 120_000L
+        val task = UploadTaskEntity(
+            id = "t_cooldown_keep",
+            callId = "c_cooldown_keep",
+            leadId = "lead_cooldown",
+            localFileUri = "content://recordings/cooldown.m4a",
+            fileName = "cooldown.m4a",
+            fileSizeBytes = 2048L,
+            status = UploadTaskEntity.STATE_RETRY_WAIT,
+            retryCount = 0,
+            maxRetries = 3,
+            nextRetryAtEpochMs = futureCooldown
+        )
+        uploadTaskDao.insert(task)
+
+        // Enqueue with initialDelaySeconds > 0 (must not throw IllegalArgumentException for expedited + delay)
+        RecordingUploadWorker.enqueueUniqueUpload(
+            context = context,
+            taskId = task.id,
+            callId = task.callId,
+            initialDelaySeconds = 120L
+        )
+        val firstInfos = workManager.getWorkInfosForUniqueWork(RecordingUploadWorker.WORK_NAME_PREFIX + task.callId).get()
+        assertEquals(1, firstInfos.size)
+        val originalWorkId = firstInfos.first().id
+
+        // Subsequent automatic enqueue without explicit policy must KEEP existing backed-off work
+        RecordingUploadWorker.enqueueUniqueUpload(
+            context = context,
+            taskId = task.id,
+            callId = task.callId
+        )
+        val secondInfos = workManager.getWorkInfosForUniqueWork(RecordingUploadWorker.WORK_NAME_PREFIX + task.callId).get()
+        assertEquals(1, secondInfos.size)
+        assertEquals(originalWorkId, secondInfos.first().id)
+
+        // Scheduler resume must preserve work and retryCount=0
+        val resumed = workManagerScheduler.resumePendingUploads()
+        assertEquals(1, resumed)
+        val persisted = uploadTaskDao.getById(task.id)
+        assertEquals(0, persisted?.retryCount)
+        assertEquals(futureCooldown, persisted?.nextRetryAtEpochMs)
+    }
 }
