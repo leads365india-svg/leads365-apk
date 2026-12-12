@@ -23,7 +23,8 @@ import javax.inject.Singleton
 class PolicyRepositoryImpl @Inject constructor(
     private val policyApiService: PolicyApiService,
     @ApplicationContext private val context: Context,
-    private val autoLeadCaptureConfig: com.leads365.apk.calls.AutoLeadCaptureConfig? = null
+    private val autoLeadCaptureConfig: com.leads365.apk.calls.AutoLeadCaptureConfig? = null,
+    private val tokenProvider: com.leads365.apk.network.auth.TokenProvider? = null
 ) : PolicyRepository {
 
     private var ioDispatcher: CoroutineDispatcher = Dispatchers.IO
@@ -33,8 +34,9 @@ class PolicyRepositoryImpl @Inject constructor(
         policyApiService: PolicyApiService,
         context: Context,
         dispatcher: CoroutineDispatcher,
-        autoLeadCaptureConfig: com.leads365.apk.calls.AutoLeadCaptureConfig? = null
-    ) : this(policyApiService, context, autoLeadCaptureConfig) {
+        autoLeadCaptureConfig: com.leads365.apk.calls.AutoLeadCaptureConfig? = null,
+        tokenProvider: com.leads365.apk.network.auth.TokenProvider? = null
+    ) : this(policyApiService, context, autoLeadCaptureConfig, tokenProvider) {
         this.ioDispatcher = dispatcher
     }
 
@@ -64,7 +66,19 @@ class PolicyRepositoryImpl @Inject constructor(
             val data = response.data
             cachePolicyData(data)
             leadConfig.setAutoLeadCreationEnabled(data.autoLeadCaptureEnabled, data.agencyId)
+            leadConfig.setOutgoingAutoLeadCreationEnabled(data.autoLeadCaptureOutgoingEnabled, data.agencyId)
             leadConfig.setMinDurationSeconds(data.autoLeadMinDurationSeconds, data.agencyId)
+
+            val encProvider = tokenProvider as? com.leads365.apk.network.auth.EncryptedTokenProvider
+            if (encProvider != null && (data.workspaces != null || !data.activeWorkspaceId.isNullOrBlank())) {
+                if (data.workspaces != null) {
+                    encProvider.saveWorkspaces(data.workspaces)
+                }
+                val resolvedWs = data.activeWorkspaceId?.trim()?.ifEmpty { null }
+                    ?: data.workspaces?.firstOrNull { it.isDefault }?.id
+                    ?: data.workspaces?.firstOrNull()?.id
+                encProvider.saveActiveWorkspaceId(resolvedWs)
+            }
 
             val updated = CachedPolicy(
                 agencyId = data.agencyId,
@@ -75,6 +89,7 @@ class PolicyRepositoryImpl @Inject constructor(
                 recordingSyncPaused = data.recordingSyncPaused,
                 enforceStrictDnr = data.enforceStrictDnr,
                 autoLeadCaptureEnabled = data.autoLeadCaptureEnabled,
+                autoLeadCaptureOutgoingEnabled = data.autoLeadCaptureOutgoingEnabled,
                 autoLeadMinDurationSeconds = data.autoLeadMinDurationSeconds,
                 lastSyncEpochMs = System.currentTimeMillis()
             )
@@ -123,12 +138,14 @@ class PolicyRepositoryImpl @Inject constructor(
     override suspend fun setAutoLeadPolicy(
         enabled: Boolean?,
         minDurationSeconds: Int?,
-        tenantId: String?
+        tenantId: String?,
+        outgoingEnabled: Boolean?
     ): AppResult<com.leads365.apk.network.models.AutoLeadPolicyData> = withContext(ioDispatcher) {
         try {
             val response = policyApiService.setAutoLeadPolicy(
                 com.leads365.apk.network.models.AutoLeadPolicyRequest(
                     enabled = enabled,
+                    outgoingEnabled = outgoingEnabled,
                     minDurationSeconds = minDurationSeconds
                 )
             )
@@ -140,20 +157,26 @@ class PolicyRepositoryImpl @Inject constructor(
 
             val policyData = response.data
             leadConfig.setAutoLeadCreationEnabled(policyData.autoLeadCaptureEnabled, tenantId)
+            leadConfig.setOutgoingAutoLeadCreationEnabled(policyData.autoLeadCaptureOutgoingEnabled, tenantId)
             leadConfig.setMinDurationSeconds(policyData.autoLeadMinDurationSeconds, tenantId)
 
             prefs.edit()
                 .putBoolean(KEY_AUTO_LEAD_ENABLED, policyData.autoLeadCaptureEnabled)
+                .putBoolean(KEY_AUTO_LEAD_OUTGOING_ENABLED, policyData.autoLeadCaptureOutgoingEnabled)
                 .putInt(KEY_AUTO_LEAD_MIN_DURATION, policyData.autoLeadMinDurationSeconds)
                 .apply()
 
             val current = _policyState.value
             _policyState.value = current.copy(
                 autoLeadCaptureEnabled = policyData.autoLeadCaptureEnabled,
+                autoLeadCaptureOutgoingEnabled = policyData.autoLeadCaptureOutgoingEnabled,
                 autoLeadMinDurationSeconds = policyData.autoLeadMinDurationSeconds
             )
 
-            Log.d(TAG, "Auto-lead policy updated: enabled=${policyData.autoLeadCaptureEnabled}, minDuration=${policyData.autoLeadMinDurationSeconds}s")
+            Log.d(
+                TAG,
+                "Auto-lead policy updated: enabled=${policyData.autoLeadCaptureEnabled}, outgoing=${policyData.autoLeadCaptureOutgoingEnabled}, minDuration=${policyData.autoLeadMinDurationSeconds}s"
+            )
             AppResult.Success(policyData)
         } catch (e: HttpException) {
             AppResult.Failure(AppError.NetworkError("Server error ${e.code()} setting auto-lead policy", httpCode = e.code(), cause = e))
@@ -186,6 +209,7 @@ class PolicyRepositoryImpl @Inject constructor(
             .putBoolean(KEY_SYNC_PAUSED, data.recordingSyncPaused)
             .putBoolean(KEY_STRICT_DNR, data.enforceStrictDnr)
             .putBoolean(KEY_AUTO_LEAD_ENABLED, data.autoLeadCaptureEnabled)
+            .putBoolean(KEY_AUTO_LEAD_OUTGOING_ENABLED, data.autoLeadCaptureOutgoingEnabled)
             .putInt(KEY_AUTO_LEAD_MIN_DURATION, data.autoLeadMinDurationSeconds)
             .putLong(KEY_LAST_SYNC, System.currentTimeMillis())
             .apply()
@@ -201,6 +225,7 @@ class PolicyRepositoryImpl @Inject constructor(
             recordingSyncPaused = prefs.getBoolean(KEY_SYNC_PAUSED, false),
             enforceStrictDnr = prefs.getBoolean(KEY_STRICT_DNR, true),
             autoLeadCaptureEnabled = prefs.getBoolean(KEY_AUTO_LEAD_ENABLED, false),
+            autoLeadCaptureOutgoingEnabled = prefs.getBoolean(KEY_AUTO_LEAD_OUTGOING_ENABLED, true),
             autoLeadMinDurationSeconds = prefs.getInt(KEY_AUTO_LEAD_MIN_DURATION, 10),
             lastSyncEpochMs = prefs.getLong(KEY_LAST_SYNC, 0L)
         )
@@ -217,6 +242,7 @@ class PolicyRepositoryImpl @Inject constructor(
         private const val KEY_SYNC_PAUSED = "key_sync_paused"
         private const val KEY_STRICT_DNR = "key_strict_dnr"
         private const val KEY_AUTO_LEAD_ENABLED = "key_auto_lead_enabled"
+        private const val KEY_AUTO_LEAD_OUTGOING_ENABLED = "key_auto_lead_outgoing_enabled"
         private const val KEY_AUTO_LEAD_MIN_DURATION = "key_auto_lead_min_duration"
         private const val KEY_LAST_SYNC = "key_last_policy_sync"
         private const val KEY_CONSENT_ACK = "key_consent_acknowledged"

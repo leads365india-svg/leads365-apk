@@ -133,10 +133,11 @@ class PrivacyViewModel @Inject constructor(
     fun setAutoLeadPolicy(
         enabled: Boolean? = null,
         minDurationSeconds: Int? = null,
-        tenantId: String? = null
+        tenantId: String? = null,
+        outgoingEnabled: Boolean? = null
     ) {
         viewModelScope.launch {
-            when (val result = policyRepository.setAutoLeadPolicy(enabled, minDurationSeconds, tenantId)) {
+            when (val result = policyRepository.setAutoLeadPolicy(enabled, minDurationSeconds, tenantId, outgoingEnabled)) {
                 is AppResult.Success -> {
                     _uiState.value = _uiState.value.copy(
                         successMessage = "Auto-lead capture settings updated"

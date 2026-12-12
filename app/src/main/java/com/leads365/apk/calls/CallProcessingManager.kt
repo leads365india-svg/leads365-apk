@@ -205,13 +205,14 @@ class CallProcessingManager(
             }
         }
 
-        // Fallback: Automatic Lead Capture for Answered Incoming and Missed/Rejected Calls
+        // Fallback: Automatic Lead Capture for Answered Incoming, Missed/Rejected, and Answered Outgoing Calls
         val currentTenantId = tokenProvider?.getAgencyAccountId()?.trim()?.ifEmpty { null }
         val currentWorkspaceId = tokenProvider?.getActiveWorkspaceId()?.trim()?.ifEmpty { null }
         val phoneDigits = normalizer.extractLast10Digits(normalizedNumber).ifEmpty {
             normalizedNumber.replace("[^0-9]".toRegex(), "")
         }
         val isAutoEnabled = autoLeadCaptureConfig?.isAutoLeadCreationEnabled() == true
+        val isOutgoingAutoEnabled = autoLeadCaptureConfig?.isOutgoingAutoLeadCreationEnabled() == true
         val minDuration = autoLeadCaptureConfig?.getMinDurationSeconds() ?: AutoLeadCaptureConfig.DEFAULT_MIN_DURATION_SECONDS
         val isValidCallerNumber = phoneDigits.length >= 7 &&
             !normalizedNumber.contains("unknown", ignoreCase = true) &&
@@ -220,14 +221,17 @@ class CallProcessingManager(
         val isMissed = callEvent.direction == CallDirection.MISSED ||
             callEvent.callType == CallLog.Calls.MISSED_TYPE ||
             callEvent.callType == CallLog.Calls.REJECTED_TYPE
+        val isOutgoing = (callEvent.direction == CallDirection.OUTGOING ||
+            callEvent.callType == CallLog.Calls.OUTGOING_TYPE) && !isMissed
         val isIncoming = (callEvent.direction == CallDirection.INCOMING ||
-            callEvent.callType == CallLog.Calls.INCOMING_TYPE) && !isMissed
+            callEvent.callType == CallLog.Calls.INCOMING_TYPE) && !isMissed && !isOutgoing
 
         val isEligibleForAutoLead = matchingLead == null &&
             isAutoEnabled &&
             isValidCallerNumber && (
                 (isIncoming && callEvent.durationSeconds >= minDuration) ||
-                isMissed
+                isMissed ||
+                (isOutgoing && isOutgoingAutoEnabled && !isMissed && callEvent.durationSeconds >= minDuration)
             )
 
         if (isEligibleForAutoLead) {
@@ -241,11 +245,15 @@ class CallProcessingManager(
 
             if (!isDnr) {
                 val autoLeadId = "lead_auto_${phoneDigits}_${callEvent.startTimeEpochMs}"
-                val provisionalName = "Unknown Caller - $normalizedNumber"
-                val leadNotes = if (isMissed) {
-                    "Auto-captured from missed incoming call"
+                val provisionalName = if (isOutgoing) {
+                    "Outbound Contact - $normalizedNumber"
                 } else {
-                    "Auto-captured from answered incoming call (${callEvent.durationSeconds}s)"
+                    "Unknown Caller - $normalizedNumber"
+                }
+                val leadNotes = when {
+                    isMissed -> "Auto-captured from missed incoming call"
+                    isOutgoing -> "Auto-captured from answered outgoing call (${callEvent.durationSeconds}s) [Outbound Call]"
+                    else -> "Auto-captured from answered incoming call (${callEvent.durationSeconds}s)"
                 }
                 val autoLead = LeadEntity(
                     id = autoLeadId,
@@ -263,7 +271,12 @@ class CallProcessingManager(
                 val saveRes = leadRepository.saveLead(autoLead)
                 if (saveRes is AppResult.Success) {
                     matchingLead = autoLead
-                    Log.i(TAG, "Auto-created provisional Lead for ${if (isMissed) "missed" else "incoming"} call: id=$autoLeadId, phone=$redactedNumber, duration=${callEvent.durationSeconds}s")
+                    val dirLabel = when {
+                        isMissed -> "missed"
+                        isOutgoing -> "outgoing"
+                        else -> "incoming"
+                    }
+                    Log.i(TAG, "Auto-created provisional Lead for $dirLabel call: id=$autoLeadId, phone=$redactedNumber, duration=${callEvent.durationSeconds}s")
                 } else {
                     Log.w(TAG, "Failed to persist auto-created Lead: $saveRes")
                 }

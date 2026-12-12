@@ -16,6 +16,7 @@ data class CachedPolicy(
     val recordingSyncPaused: Boolean = false,
     val enforceStrictDnr: Boolean = true,
     val autoLeadCaptureEnabled: Boolean = false,
+    val autoLeadCaptureOutgoingEnabled: Boolean = true,
     val autoLeadMinDurationSeconds: Int = 10,
     val lastSyncEpochMs: Long = 0L
 )
@@ -34,7 +35,8 @@ interface PolicyRepository {
     suspend fun setAutoLeadPolicy(
         enabled: Boolean? = null,
         minDurationSeconds: Int? = null,
-        tenantId: String? = null
+        tenantId: String? = null,
+        outgoingEnabled: Boolean? = null
     ): AppResult<com.leads365.apk.network.models.AutoLeadPolicyData>
 
     /** Mark first-run privacy consent as acknowledged by the user. */

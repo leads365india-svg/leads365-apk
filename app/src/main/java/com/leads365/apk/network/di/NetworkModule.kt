@@ -95,9 +95,19 @@ object NetworkModule {
                         .addConverterFactory(json.asConverterFactory("application/json".toMediaType()))
                         .build()
                     val authService = rawRetrofit.create(ApiService::class.java)
-                    runBlocking {
+                    val refreshed = runBlocking {
                         authService.refreshToken(TokenRefreshRequest(refreshToken))
                     }
+                    val resolvedWs = (refreshed.activeWorkspaceId ?: refreshed.active_workspace_id)?.trim()?.ifEmpty { null }
+                    if (tokenProvider is EncryptedTokenProvider) {
+                        if (refreshed.workspaces != null) {
+                            tokenProvider.saveWorkspaces(refreshed.workspaces)
+                        }
+                        if (resolvedWs != null || refreshed.workspaces != null) {
+                            tokenProvider.saveActiveWorkspaceId(resolvedWs)
+                        }
+                    }
+                    refreshed
                 } catch (e: Exception) {
                     null
                 }

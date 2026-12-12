@@ -6,7 +6,10 @@ import kotlinx.serialization.Serializable
 data class TokenResponse(
     val accessToken: String,
     val refreshToken: String,
-    val expiresInSec: Long = 3600L
+    val expiresInSec: Long = 3600L,
+    val activeWorkspaceId: String? = null,
+    val active_workspace_id: String? = null,
+    val workspaces: List<WorkspaceDto>? = null
 )
 
 @Serializable

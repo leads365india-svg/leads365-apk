@@ -36,7 +36,8 @@ sealed class UploadExecutionResult {
     data class RetryableFailure(
         val statusCode: Int?,
         val reason: String,
-        val retryAfterSeconds: Long? = null
+        val retryAfterSeconds: Long? = null,
+        val isWorkspaceMismatch: Boolean = false
     ) : UploadExecutionResult()
 
     data class PermanentFailure(
@@ -283,8 +284,15 @@ open class RecordingUploadManager @Inject constructor(
                         UploadExecutionResult.RejectedByServer(403, sanitized)
                     }
                     404 -> {
+                        val isWorkspaceMismatch = responseBody.contains("WORKSPACE_NOT_FOUND", ignoreCase = true) ||
+                            responseBody.contains("Workspace not found", ignoreCase = true) ||
+                            responseBody.contains("does not belong to this organization", ignoreCase = true)
                         val sanitized = extractErrorMessage(responseBody, "Call record not found on server")
-                        UploadExecutionResult.RetryableFailure(404, sanitized)
+                        UploadExecutionResult.RetryableFailure(
+                            statusCode = 404,
+                            reason = sanitized,
+                            isWorkspaceMismatch = isWorkspaceMismatch
+                        )
                     }
                     413 -> {
                         UploadExecutionResult.PermanentFailure(413, "File exceeds maximum permitted size (200MB)")

@@ -288,11 +288,20 @@ class CallRepositoryImpl(
             call.notes?.contains("Unlinked") == true ||
             call.notes?.contains("Missed") == true
 
-        val isAutoLead = isUnlinkedOrAuto && call.callType != CallLog.Calls.OUTGOING_TYPE && (
+        val isAnsweredOutgoingAuto =
+            call.callType == CallLog.Calls.OUTGOING_TYPE &&
+            !call.callOutcome.equals("Missed", ignoreCase = true) &&
+            !call.callOutcome.equals("Rejected", ignoreCase = true) &&
+            call.durationSeconds > 0L &&
+            (call.leadId?.startsWith("lead_auto_") == true ||
+                call.notes?.contains("Auto-captured from answered outgoing call") == true)
+
+        val isAutoLead = isUnlinkedOrAuto && (
             call.callType == CallLog.Calls.INCOMING_TYPE ||
             call.callType == CallLog.Calls.MISSED_TYPE ||
             call.callType == CallLog.Calls.REJECTED_TYPE ||
-            call.callOutcome.equals("Missed", ignoreCase = true)
+            call.callOutcome.equals("Missed", ignoreCase = true) ||
+            isAnsweredOutgoingAuto
         )
 
         val resolvedOutcome = call.callOutcome ?: if (call.callType == CallLog.Calls.MISSED_TYPE || call.callType == CallLog.Calls.REJECTED_TYPE) "Missed" else null
@@ -334,7 +343,8 @@ class CallRepositoryImpl(
                 val retryAutoCreateLead = if (
                     unlinkedCall.callType == CallLog.Calls.INCOMING_TYPE ||
                     unlinkedCall.callType == CallLog.Calls.MISSED_TYPE ||
-                    unlinkedCall.callType == CallLog.Calls.REJECTED_TYPE
+                    unlinkedCall.callType == CallLog.Calls.REJECTED_TYPE ||
+                    isAnsweredOutgoingAuto
                 ) true else null
                 val retryRequest = request.copy(
                     leadId = "",
@@ -392,14 +402,23 @@ class CallRepositoryImpl(
                         val isInboundOrMissedCall = call.callType == CallLog.Calls.INCOMING_TYPE ||
                             call.callType == CallLog.Calls.MISSED_TYPE ||
                             call.callType == CallLog.Calls.REJECTED_TYPE
+                        val isOutgoingCall = call.callType == CallLog.Calls.OUTGOING_TYPE
                         val newLead = LeadEntity(
                             id = serverLeadId,
-                            name = if (isInboundOrMissedCall) "Unknown Caller - ${call.normalizedNumber}" else call.rawNumber.ifBlank { call.normalizedNumber },
+                            name = when {
+                                isOutgoingCall -> "Outbound Contact - ${call.normalizedNumber}"
+                                isInboundOrMissedCall -> "Unknown Caller - ${call.normalizedNumber}"
+                                else -> call.rawNumber.ifBlank { call.normalizedNumber }
+                            },
                             rawNumber = call.rawNumber,
                             normalizedNumber = call.normalizedNumber,
                             status = "New",
                             isDoNotRecord = false,
-                            notes = call.notes ?: if (isInboundOrMissedCall) "Auto-captured from answered incoming call" else "",
+                            notes = call.notes ?: when {
+                                isOutgoingCall -> "Auto-captured from answered outgoing call [Outbound Call]"
+                                isInboundOrMissedCall -> "Auto-captured from answered incoming call"
+                                else -> ""
+                            },
                             createdAtEpochMs = call.startTimeEpochMs,
                             updatedAtEpochMs = System.currentTimeMillis(),
                             workspaceId = call.workspaceId ?: tokenProvider?.getActiveWorkspaceId()?.trim()?.ifEmpty { null },
@@ -927,6 +946,15 @@ class CallRepositoryImpl(
             AppResult.Success(Unit)
         } catch (e: Exception) {
             AppResult.Failure(AppError.StorageError("Failed to delete call $id: ${e.message}", e))
+        }
+    }
+
+    override suspend fun updateWorkspaceForCall(callId: String, workspaceId: String?): AppResult<Unit> = withContext(ioDispatcher) {
+        try {
+            callDao.updateWorkspaceForCall(callId, workspaceId)
+            AppResult.Success(Unit)
+        } catch (e: Exception) {
+            AppResult.Failure(AppError.StorageError("Failed to update workspace for call $callId: ${e.message}", e))
         }
     }
 

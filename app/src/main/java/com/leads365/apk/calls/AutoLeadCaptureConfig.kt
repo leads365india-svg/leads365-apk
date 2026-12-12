@@ -51,8 +51,8 @@ class AutoLeadCaptureConfig(
     }
 
     /**
-     * Whether automatic lead creation from answered incoming calls is enabled.
-     * Default: true (automatically captures leads from answered incoming calls).
+     * Whether automatic lead creation from answered incoming/missed calls is enabled.
+     * Default: true.
      */
     fun isAutoLeadCreationEnabled(tenantId: String? = null): Boolean {
         val key = getScopedKey(KEY_AUTO_CREATE_LEAD, tenantId)
@@ -68,7 +68,24 @@ class AutoLeadCaptureConfig(
     }
 
     /**
-     * Minimum duration in seconds required for an answered incoming call to trigger lead creation.
+     * Whether automatic lead creation from answered outgoing calls is enabled.
+     * Default: true (enforced alongside isAutoLeadCreationEnabled and minDurationSeconds).
+     */
+    fun isOutgoingAutoLeadCreationEnabled(tenantId: String? = null): Boolean {
+        val key = getScopedKey(KEY_AUTO_CREATE_OUTGOING_LEAD, tenantId)
+        return prefs.getBoolean(key, DEFAULT_OUTGOING_ENABLED)
+    }
+
+    /**
+     * Update the outgoing auto lead creation toggle state for the target tenant.
+     */
+    fun setOutgoingAutoLeadCreationEnabled(enabled: Boolean, tenantId: String? = null) {
+        val key = getScopedKey(KEY_AUTO_CREATE_OUTGOING_LEAD, tenantId)
+        prefs.edit().putBoolean(key, enabled).apply()
+    }
+
+    /**
+     * Minimum duration in seconds required for an answered call to trigger lead creation.
      * Default: 10 seconds.
      */
     fun getMinDurationSeconds(tenantId: String? = null): Int {
@@ -87,9 +104,11 @@ class AutoLeadCaptureConfig(
     companion object {
         const val PREFS_NAME = "com.leads365.apk.preferences"
         const val KEY_AUTO_CREATE_LEAD = "key_auto_create_lead_from_incoming_calls"
+        const val KEY_AUTO_CREATE_OUTGOING_LEAD = "key_auto_create_lead_from_outgoing_calls"
         const val KEY_MIN_DURATION_SECONDS = "key_auto_create_lead_min_duration_seconds"
 
         const val DEFAULT_ENABLED = true
+        const val DEFAULT_OUTGOING_ENABLED = true
         const val DEFAULT_MIN_DURATION_SECONDS = 10
     }
 }

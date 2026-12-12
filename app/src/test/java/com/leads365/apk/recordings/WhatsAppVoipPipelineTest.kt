@@ -819,6 +819,86 @@ class WhatsAppVoipPipelineTest {
         assertEquals("com.whatsapp.w4b", req.sourceApp)
     }
 
+    @Test
+    fun `outgoing WhatsApp VoIP answered call with AutoLeadCaptureConfig creates provisional Outbound Call lead and requests autoCreateLead`() = runBlocking {
+        val autoConfig = com.leads365.apk.calls.AutoLeadCaptureConfig(context).apply {
+            setAutoLeadCreationEnabled(true, "tenant_wa_01")
+            setOutgoingAutoLeadCreationEnabled(true, "tenant_wa_01")
+            setMinDurationSeconds(10, "tenant_wa_01")
+        }
+        val autoEnqueueHelper = VoipCallEnqueueHelper(
+            context = context,
+            callRepository = callRepository,
+            uploadQueueRepository = uploadQueueRepository,
+            leadDao = database.leadDao(),
+            policyRepository = policyRepository,
+            tokenProvider = tokenProvider,
+            workManagerScheduler = scheduler,
+            phoneNumberNormalizer = PhoneNumberNormalizer("IN"),
+            autoLeadCaptureConfig = autoConfig
+        )
+
+        val outgoingAudioFile = File(voipDir, "WA_auto_out_1732633333000.m4a").apply {
+            writeBytes(ByteArray(4096) { 0x55 })
+        }
+        val enqueued = autoEnqueueHelper.enqueueVoipRecording(
+            callerIdentifier = "+91 98765 55443",
+            sourceApp = "com.whatsapp",
+            file = outgoingAudioFile,
+            startTimeMs = 1732633333000L,
+            durationSec = 28,
+            callType = android.provider.CallLog.Calls.OUTGOING_TYPE
+        )
+        assertTrue(enqueued)
+
+        val expectedCallId = "wa_voip_tenant_wa_01_install_wa_01_1732633333000"
+        val savedCall = database.callDao().getByClientCallId(expectedCallId)
+        assertNotNull(savedCall)
+        assertTrue("Expected provisional lead_auto_ ID", savedCall!!.leadId?.startsWith("lead_auto_") == true)
+        assertTrue("Call must be linked to provisional lead", savedCall.isLeadCall)
+
+        val savedLead = database.leadDao().getById(savedCall.leadId!!)
+        assertNotNull("Provisional Outbound Call lead must be saved locally", savedLead)
+        assertEquals("+919876555443", savedLead!!.normalizedNumber)
+        assertTrue(savedLead.notes.contains("Outbound Call"))
+
+        val savedTask = database.uploadTaskDao().getByCallId(expectedCallId)
+        assertEquals(savedLead.id, savedTask?.leadId)
+
+        val capturedRequests = mutableListOf<CallReportRequest>()
+        val mockApi = object : CallApiService {
+            override suspend fun reportCall(request: CallReportRequest): CallReportResponse {
+                capturedRequests.add(request)
+                return CallReportResponse(
+                    success = true,
+                    callId = "srv_wa_out_auto_1",
+                    leadId = "srv_lead_wa_out_1",
+                    autoLeadCreated = true
+                )
+            }
+        }
+        val repo = CallRepositoryImpl(
+            callDao = database.callDao(),
+            callApiService = mockApi,
+            tokenProvider = tokenProvider,
+            uploadTaskDao = database.uploadTaskDao(),
+            recordingDiscoveryCoordinatorProvider = null,
+            context = context,
+            directCoordinator = null,
+            leadDao = database.leadDao()
+        )
+        val reportResult = repo.reportCallToBackend(expectedCallId)
+        assertTrue(reportResult is AppResult.Success)
+        assertEquals(1, capturedRequests.size)
+        val req = capturedRequests.first()
+        assertEquals(true, req.autoCreateLead)
+        assertEquals("whatsapp_voip", req.source)
+        assertEquals("OUTGOING", req.callDirection)
+
+        val upgradedTask = database.uploadTaskDao().getByCallId(expectedCallId)
+        assertEquals("srv_lead_wa_out_1", upgradedTask?.leadId)
+    }
+
     private data class ScheduledUpload(
         val taskId: String,
         val fileUri: String,
@@ -859,7 +939,8 @@ class WhatsAppVoipPipelineTest {
         override suspend fun setAutoLeadPolicy(
             enabled: Boolean?,
             minDurationSeconds: Int?,
-            tenantId: String?
+            tenantId: String?,
+            outgoingEnabled: Boolean?
         ): AppResult<AutoLeadPolicyData> = AppResult.Success(AutoLeadPolicyData())
 
         override fun acknowledgeConsent() {

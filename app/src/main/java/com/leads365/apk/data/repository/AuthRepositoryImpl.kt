@@ -161,6 +161,28 @@ class AuthRepositoryImpl(
         }
     }
 
+    override fun updateWorkspaceContext(
+        activeWorkspaceId: String?,
+        workspaces: List<com.leads365.apk.network.models.WorkspaceDto>?
+    ) {
+        if (workspaces != null) {
+            encryptedTokenProvider.saveWorkspaces(workspaces)
+        }
+        val resolvedActive = activeWorkspaceId?.trim()?.ifEmpty { null }
+            ?: workspaces?.firstOrNull { it.isDefault }?.id
+            ?: workspaces?.firstOrNull()?.id
+        if (resolvedActive != null || workspaces != null) {
+            encryptedTokenProvider.saveActiveWorkspaceId(resolvedActive)
+            val current = _authState.value
+            if (current is AuthState.Authenticated) {
+                _authState.value = current.copy(
+                    workspaces = workspaces ?: current.workspaces,
+                    activeWorkspaceId = resolvedActive
+                )
+            }
+        }
+    }
+
     override suspend fun login(email: String, password: String): AppResult<AuthData> = withContext(ioDispatcher) {
         if (email.isBlank() || password.isBlank()) {
             return@withContext AppResult.Failure(AppError.ValidationError("Email and password are required", field = "credentials"))

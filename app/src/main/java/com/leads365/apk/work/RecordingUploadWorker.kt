@@ -171,7 +171,26 @@ class RecordingUploadWorker(
         if (!targetCallId.isNullOrBlank()) {
             if (localCall != null && localCall.syncStatus != "SYNCED") {
                 Log.i(TAG, "Call record $targetCallId has syncStatus=${localCall.syncStatus}. Synchronizing to backend before file upload.")
-                val reportResult = callRepository.reportCallToBackend(targetCallId)
+                var reportResult = callRepository.reportCallToBackend(targetCallId)
+                if (reportResult is AppResult.Failure) {
+                    val firstError = reportResult.error.message ?: ""
+                    val isWsMismatchReport = isWorkspaceMismatchError(
+                        (reportResult.error as? com.leads365.apk.core.AppError.NetworkError)?.httpCode,
+                        firstError
+                    )
+                    if (isWsMismatchReport) {
+                        Log.w(TAG, "Detected workspace mismatch on reportCallToBackend for $targetCallId; refreshing policy & repairing Room workspaceId.")
+                        refreshAndRepairWorkspaceContext(
+                            authRepository = authRepository,
+                            policyRepository = policyRepository,
+                            callRepository = callRepository,
+                            uploadQueueRepository = uploadQueueRepository,
+                            taskId = task.id,
+                            callId = targetCallId
+                        )
+                        reportResult = callRepository.reportCallToBackend(targetCallId)
+                    }
+                }
                 if (reportResult is AppResult.Failure) {
                     val errorMsg = reportResult.error.message ?: "Failed to report call to backend before recording upload"
                     Log.w(TAG, "Call pre-upload report failed for $targetCallId: $errorMsg")
@@ -184,7 +203,12 @@ class RecordingUploadWorker(
                                 ?: RecordingUploadManager.DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS
                         )
                     }
-                    val isTransient = reportResult.error is com.leads365.apk.core.AppError.NetworkError ||
+                    val isWsMismatchFinal = isWorkspaceMismatchError(
+                        (reportResult.error as? com.leads365.apk.core.AppError.NetworkError)?.httpCode,
+                        errorMsg
+                    )
+                    val isTransient = isWsMismatchFinal ||
+                            reportResult.error is com.leads365.apk.core.AppError.NetworkError ||
                             reportResult.error is com.leads365.apk.core.AppError.AuthError ||
                             (reportResult.error is com.leads365.apk.core.AppError.NetworkError && (reportResult.error.httpCode ?: 0) >= 500) ||
                             reportResult.error.cause is java.io.IOException ||
@@ -220,8 +244,26 @@ class RecordingUploadWorker(
         uploadQueueRepository.updateStatus(task.id, UploadTaskEntity.STATE_UPLOADING)
         showNotification(applicationContext, task.fileName, "Uploading call recording...")
 
-        // 6. Execute Streaming Upload
-        return@withContext when (val result = uploadManager.uploadRecording(currentTask)) {
+        // 6. Execute Streaming Upload (with inline recovery once if server reports 404 WORKSPACE_NOT_FOUND)
+        var result = uploadManager.uploadRecording(currentTask)
+        var effectiveTask = currentTask
+        if (result is UploadExecutionResult.RetryableFailure &&
+            (result.isWorkspaceMismatch || isWorkspaceMismatchError(result.statusCode, result.reason))
+        ) {
+            Log.w(TAG, "Workspace mismatch on upload for task ${task.id}. Refreshing activeWorkspaceId and repairing Room records before inline retry.")
+            val repairedWs = refreshAndRepairWorkspaceContext(
+                authRepository = authRepository,
+                policyRepository = policyRepository,
+                callRepository = callRepository,
+                uploadQueueRepository = uploadQueueRepository,
+                taskId = task.id,
+                callId = targetCallId
+            )
+            effectiveTask = currentTask.copy(workspaceId = repairedWs)
+            result = uploadManager.uploadRecording(effectiveTask)
+        }
+
+        return@withContext when (result) {
             is UploadExecutionResult.Success -> {
                 Log.i(TAG, "Upload succeeded for task ${task.id}, call ${task.callId}. AlreadyUploaded=${result.isAlreadyUploaded}")
                 uploadQueueRepository.updateStatus(task.id, UploadTaskEntity.STATE_UPLOADED)
@@ -234,7 +276,7 @@ class RecordingUploadWorker(
                         recordingFileSizeBytes = task.fileSizeBytes
                     )
                 }
-                deleteLocalVoipFileIfManaged(applicationContext, currentTask.localFileUri)
+                deleteLocalVoipFileIfManaged(applicationContext, effectiveTask.localFileUri)
                 showNotification(applicationContext, task.fileName, "Upload complete", isComplete = true)
                 Result.success()
             }
@@ -247,7 +289,7 @@ class RecordingUploadWorker(
                 }
                 handleTransientUploadFailure(
                     uploadQueueRepository = uploadQueueRepository,
-                    task = currentTask,
+                    task = effectiveTask,
                     reason = result.reason,
                     retryAfterSeconds = rateLimitRetryAfter
                 )
@@ -386,6 +428,40 @@ class RecordingUploadWorker(
         }
     }
 
+    private suspend fun refreshAndRepairWorkspaceContext(
+        authRepository: AuthRepository,
+        policyRepository: PolicyRepository,
+        callRepository: CallRepository,
+        uploadQueueRepository: UploadQueueRepository,
+        taskId: String,
+        callId: String?
+    ): String? {
+        return try {
+            val policyRes = policyRepository.syncPolicy()
+            val refreshedWs = if (policyRes is AppResult.Success &&
+                (policyRes.data.workspaces != null || !policyRes.data.activeWorkspaceId.isNullOrBlank())
+            ) {
+                val resolved = policyRes.data.activeWorkspaceId?.trim()?.ifEmpty { null }
+                    ?: policyRes.data.workspaces?.firstOrNull { it.isDefault }?.id
+                    ?: policyRes.data.workspaces?.firstOrNull()?.id
+                authRepository.updateWorkspaceContext(resolved, policyRes.data.workspaces)
+                resolved
+            } else {
+                authRepository.getActiveWorkspaceId()?.trim()?.ifEmpty { null }
+            }
+
+            uploadQueueRepository.updateWorkspaceForCall(taskId, refreshedWs)
+            if (!callId.isNullOrBlank()) {
+                uploadQueueRepository.updateWorkspaceForCall(callId, refreshedWs)
+                callRepository.updateWorkspaceForCall(callId, refreshedWs)
+            }
+            refreshedWs
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to refresh/repair workspace context: ${e.message}")
+            authRepository.getActiveWorkspaceId()?.trim()?.ifEmpty { null }
+        }
+    }
+
     private fun ensureNotificationChannel(context: Context) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val name = "Call Recording Uploads"
@@ -418,6 +494,18 @@ class RecordingUploadWorker(
             UploadTaskEntity.STATUS_CANCELLED,
             UploadTaskEntity.STATE_TENANT_MISMATCH
         )
+
+        internal fun isWorkspaceMismatchError(statusCode: Int?, reason: String?): Boolean {
+            val msg = reason ?: ""
+            if (msg.contains("WORKSPACE_NOT_FOUND", ignoreCase = true) ||
+                msg.contains("Workspace not found", ignoreCase = true) ||
+                msg.contains("does not belong to this organization", ignoreCase = true) ||
+                msg.contains("WORKSPACE_MISMATCH", ignoreCase = true)
+            ) {
+                return true
+            }
+            return statusCode == 404 && msg.contains("workspace", ignoreCase = true)
+        }
 
         internal fun isTransientFailure(statusCode: Int?, reason: String): Boolean {
             if (statusCode == 413) return false

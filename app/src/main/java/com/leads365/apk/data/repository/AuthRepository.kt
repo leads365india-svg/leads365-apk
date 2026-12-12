@@ -31,6 +31,10 @@ interface AuthRepository {
     fun getWorkspaces(): List<com.leads365.apk.network.models.WorkspaceDto> = emptyList()
     fun getActiveWorkspaceId(): String? = null
     fun switchWorkspace(workspaceId: String) {}
+    fun updateWorkspaceContext(
+        activeWorkspaceId: String?,
+        workspaces: List<com.leads365.apk.network.models.WorkspaceDto>? = null
+    ) {}
 
     suspend fun login(email: String, password: String): AppResult<AuthData>
     suspend fun registerDevice(

@@ -108,6 +108,15 @@ class UploadQueueRepositoryImpl @Inject constructor(
         }
     }
 
+    override suspend fun updateWorkspaceForCall(targetId: String, workspaceId: String?): AppResult<Unit> = withContext(ioDispatcher) {
+        try {
+            uploadTaskDao.updateWorkspaceForCall(targetId, workspaceId, System.currentTimeMillis())
+            AppResult.Success(Unit)
+        } catch (e: Exception) {
+            AppResult.Failure(AppError.StorageError("Failed to update workspace for task $targetId: ${e.message}", e))
+        }
+    }
+
     override suspend fun deleteTaskById(id: String): AppResult<Unit> = withContext(ioDispatcher) {
         try {
             uploadTaskDao.deleteById(id)

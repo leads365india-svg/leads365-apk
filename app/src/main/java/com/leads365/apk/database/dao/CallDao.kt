@@ -101,6 +101,9 @@ interface CallDao {
     @Query("UPDATE calls SET syncStatus = :status, syncErrorMessage = :errorMessage WHERE id = :callId OR clientCallId = :callId")
     suspend fun updateSyncStatus(callId: String, status: String, errorMessage: String?): Int
 
+    @Query("UPDATE calls SET workspaceId = :workspaceId WHERE id = :callId OR clientCallId = :callId")
+    suspend fun updateWorkspaceForCall(callId: String, workspaceId: String?): Int
+
     @Query("""
         UPDATE calls 
         SET hasRecording = :hasRecording, recordingUri = :recordingUri, recordingFileName = :recordingFileName, recordingFileSizeBytes = :recordingFileSizeBytes 

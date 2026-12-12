@@ -7,6 +7,7 @@ import android.provider.CallLog
 import android.provider.ContactsContract
 import android.content.pm.PackageManager
 import androidx.core.content.ContextCompat
+import com.leads365.apk.calls.AutoLeadCaptureConfig
 import com.leads365.apk.core.PhoneNumberNormalizer
 import com.leads365.apk.data.repository.CallRepository
 import com.leads365.apk.data.repository.PolicyRepository
@@ -44,8 +45,30 @@ class VoipCallEnqueueHelper @Inject constructor(
     private val policyRepository: PolicyRepository,
     private val tokenProvider: TokenProvider,
     private val workManagerScheduler: WorkManagerScheduler,
-    private val phoneNumberNormalizer: PhoneNumberNormalizer
+    private val phoneNumberNormalizer: PhoneNumberNormalizer,
+    private val autoLeadCaptureConfig: AutoLeadCaptureConfig? = null
 ) {
+
+    constructor(
+        context: Context,
+        callRepository: CallRepository,
+        uploadQueueRepository: UploadQueueRepository,
+        leadDao: LeadDao,
+        policyRepository: PolicyRepository,
+        tokenProvider: TokenProvider,
+        workManagerScheduler: WorkManagerScheduler,
+        phoneNumberNormalizer: PhoneNumberNormalizer
+    ) : this(
+        context = context,
+        callRepository = callRepository,
+        uploadQueueRepository = uploadQueueRepository,
+        leadDao = leadDao,
+        policyRepository = policyRepository,
+        tokenProvider = tokenProvider,
+        workManagerScheduler = workManagerScheduler,
+        phoneNumberNormalizer = phoneNumberNormalizer,
+        autoLeadCaptureConfig = null
+    )
 
     /**
      * Validates and enqueues a WhatsApp VoIP recording for upload.
@@ -139,22 +162,7 @@ class VoipCallEnqueueHelper @Inject constructor(
             return@withContext false
         }
 
-        // ── 5. Build canonical IDs ───────────────────────────────────────────
-        val clientCallId = if (!tenantId.isNullOrBlank() && !installId.isNullOrBlank()) {
-            "wa_voip_${tenantId}_${installId}_$startTimeMs"
-        } else {
-            "local_pending_call_wa_$startTimeMs"
-        }
-
-        val syncStatus  = if (clientCallId.startsWith("local_pending_call_")) "DEFERRED_IDENTITY" else "PENDING"
-        val workspaceId = matchedLead?.workspaceId?.trim()?.ifEmpty { null }
-            ?: tokenProvider.getActiveWorkspaceId()?.trim()?.ifEmpty { null }
-
-        // ── 6. Build human-readable note ─────────────────────────────────────
-        val appLabel    = if (sourceApp == "com.whatsapp.w4b") "WhatsApp Business" else "WhatsApp"
-        val fileUriStr  = Uri.fromFile(file).toString()
-
-        // ── 7. Probe actual audio duration & persist CallEntity ───────────────
+        // ── 5. Probe actual audio duration & build canonical IDs ──────────────
         val actualAudioDurationSec = runCatching {
             val mmr = android.media.MediaMetadataRetriever()
             try {
@@ -166,6 +174,82 @@ class VoipCallEnqueueHelper @Inject constructor(
             }
         }.getOrNull()?.takeIf { it > 0 }
         val finalDurationSec = actualAudioDurationSec ?: durationSec.coerceAtLeast(1)
+
+        val clientCallId = if (!tenantId.isNullOrBlank() && !installId.isNullOrBlank()) {
+            "wa_voip_${tenantId}_${installId}_$startTimeMs"
+        } else {
+            "local_pending_call_wa_$startTimeMs"
+        }
+
+        val syncStatus  = if (clientCallId.startsWith("local_pending_call_")) "DEFERRED_IDENTITY" else "PENDING"
+        val workspaceId = matchedLead?.workspaceId?.trim()?.ifEmpty { null }
+            ?: tokenProvider.getActiveWorkspaceId()?.trim()?.ifEmpty { null }
+
+        // ── 5b. WhatsApp Outgoing Call Auto-Lead Capture (answered >= minDuration + valid phone) ──
+        var autoCreatedOutboundLead = false
+        val isOutgoingCall = callType == CallLog.Calls.OUTGOING_TYPE
+        val isAutoEnabled = autoLeadCaptureConfig?.isAutoLeadCreationEnabled(tenantId) == true
+        val isOutgoingAutoEnabled = autoLeadCaptureConfig?.isOutgoingAutoLeadCreationEnabled(tenantId) == true
+        val minDuration = autoLeadCaptureConfig?.getMinDurationSeconds(tenantId)
+            ?: AutoLeadCaptureConfig.DEFAULT_MIN_DURATION_SECONDS
+
+        val outboundPhone = resolvedPhone
+        if (matchedLead == null &&
+            isOutgoingCall &&
+            isAutoEnabled &&
+            isOutgoingAutoEnabled &&
+            finalDurationSec >= minDuration &&
+            !outboundPhone.isNullOrBlank()
+        ) {
+            val resolvedDigits = phoneNumberNormalizer.extractLast10Digits(outboundPhone)
+                .ifEmpty { outboundPhone.replace(Regex("[^0-9]"), "") }
+            if (resolvedDigits.length >= 7) {
+                val phoneDnr = tenantLeads.any {
+                    it.isDoNotRecord &&
+                        (it.normalizedNumber == outboundPhone ||
+                            phoneNumberNormalizer.extractLast10Digits(it.normalizedNumber) == resolvedDigits)
+                }
+                if (phoneDnr) {
+                    runCatching { file.delete() }
+                    return@withContext false
+                }
+
+                val provisionalLeadId = "lead_auto_${resolvedDigits}_$startTimeMs"
+                val provisionalName = if (
+                    !trimmedCaller.equals("WhatsApp Contact", ignoreCase = true) &&
+                    !phoneNumberNormalizer.isValid(trimmedCaller)
+                ) {
+                    trimmedCaller
+                } else {
+                    "Outbound Contact - $outboundPhone"
+                }
+                val autoLead = LeadEntity(
+                    id = provisionalLeadId,
+                    name = provisionalName,
+                    rawNumber = trimmedCaller,
+                    normalizedNumber = outboundPhone,
+                    status = "New",
+                    isDoNotRecord = false,
+                    notes = "Auto-captured from answered outgoing call (${finalDurationSec}s) [Outbound Call • WhatsApp]",
+                    createdAtEpochMs = startTimeMs,
+                    updatedAtEpochMs = System.currentTimeMillis(),
+                    workspaceId = workspaceId,
+                    tenantId = tenantId
+                )
+                leadDao.insert(autoLead)
+                matchedLead = autoLead
+                autoCreatedOutboundLead = true
+            }
+        }
+
+        // ── 6. Build human-readable note ─────────────────────────────────────
+        val appLabel    = if (sourceApp == "com.whatsapp.w4b") "WhatsApp Business" else "WhatsApp"
+        val fileUriStr  = Uri.fromFile(file).toString()
+        val callNotes = if (autoCreatedOutboundLead) {
+            "$appLabel Call • $trimmedCaller • Auto-captured from answered outgoing call (${finalDurationSec}s) [Outbound Call]"
+        } else {
+            "$appLabel Call • $trimmedCaller"
+        }
 
         val callEntity = CallEntity(
             id                    = clientCallId,
@@ -186,7 +270,7 @@ class VoipCallEnqueueHelper @Inject constructor(
             localFilePath         = file.absolutePath,
             workspaceId           = workspaceId,
             tenantId              = tenantId,
-            notes                 = "$appLabel Call • $trimmedCaller"
+            notes                 = callNotes
         )
         callRepository.recordCall(callEntity)
 

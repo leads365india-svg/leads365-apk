@@ -46,7 +46,12 @@ android {
         }
         create("prod") {
             dimension = "environment"
-            buildConfigField("String", "BASE_URL", "\"https://api.leads365.com/api/\"")
+            val defaultProdUrl = "https://leadmanagementsystem-ji6g.onrender.com/api/"
+            val prodBackendUrl = (project.findProperty("prodBackendUrl") as? String)
+                ?: System.getenv("PROD_BACKEND_URL")
+                ?: defaultProdUrl
+            val canonicalProdUrl = if (prodBackendUrl.endsWith("/")) prodBackendUrl else "$prodBackendUrl/"
+            buildConfigField("String", "BASE_URL", "\"$canonicalProdUrl\"")
             buildConfigField("String", "ENV_NAME", "\"prod\"")
         }
     }

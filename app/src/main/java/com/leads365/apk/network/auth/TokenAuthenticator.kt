@@ -51,9 +51,18 @@ class TokenAuthenticator(
 
             return if (newTokens != null && newTokens.accessToken.isNotBlank()) {
                 tokenProvider.saveTokens(newTokens.accessToken, newTokens.refreshToken)
-                response.request.newBuilder()
+                val retryBuilder = response.request.newBuilder()
                     .header(HEADER_AUTHORIZATION, "Bearer ${newTokens.accessToken}")
-                    .build()
+                val resolvedWs = (newTokens.activeWorkspaceId ?: newTokens.active_workspace_id)
+                    ?.trim()
+                    ?.ifEmpty { null }
+                    ?: tokenProvider.getActiveWorkspaceId()?.trim()?.ifEmpty { null }
+                if (!resolvedWs.isNullOrBlank()) {
+                    retryBuilder.header("X-Workspace-Id", resolvedWs)
+                } else {
+                    retryBuilder.removeHeader("X-Workspace-Id")
+                }
+                retryBuilder.build()
             } else {
                 // Refresh failed or revoked by server
                 tokenProvider.clearTokens()

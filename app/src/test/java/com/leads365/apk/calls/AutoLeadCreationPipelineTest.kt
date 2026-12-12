@@ -279,9 +279,63 @@ class AutoLeadCreationPipelineTest {
     }
 
     @Test
-    fun testAutoLeadCreationEnabled_outgoingCallToUnknownNumber_isRejected() = runBlocking {
-        // Given feature is ON
+    fun testAutoLeadCreationEnabled_outgoingCallDisabled_isRejected() = runBlocking {
+        // Given auto-lead is ON globally, but outgoing auto-lead capture is OFF
         autoLeadCaptureConfig.setAutoLeadCreationEnabled(true)
+        autoLeadCaptureConfig.setOutgoingAutoLeadCreationEnabled(false)
+
+        val outgoingEvent = CallEvent(
+            id = "call_evt_105_disabled",
+            rawNumber = "+919876543210",
+            normalizedNumber = "+919876543210",
+            direction = CallDirection.OUTGOING,
+            startTimeEpochMs = 1730350004000L,
+            endTimeEpochMs = 1730350049000L,
+            durationSeconds = 45L
+        )
+
+        val result = callProcessingManager.processCallEvent(outgoingEvent)
+        assertTrue("Outgoing unknown call must be rejected when outgoing auto-lead is OFF", result is CallProcessingResult.RejectedNotALead)
+        val allLeads = (leadRepository.getAllLeads() as AppResult.Success).data
+        assertEquals("No lead should be created when outgoing auto-lead is disabled", 0, allLeads.size)
+    }
+
+    @Test
+    fun testAutoLeadCreationEnabled_outgoingUnansweredOrShortCall_isRejected() = runBlocking {
+        autoLeadCaptureConfig.setAutoLeadCreationEnabled(true)
+        autoLeadCaptureConfig.setOutgoingAutoLeadCreationEnabled(true)
+        autoLeadCaptureConfig.setMinDurationSeconds(10)
+
+        val zeroSecOutgoing = CallEvent(
+            id = "call_evt_105_zero",
+            rawNumber = "+919876543211",
+            normalizedNumber = "+919876543211",
+            direction = CallDirection.OUTGOING,
+            startTimeEpochMs = 1730350004000L,
+            endTimeEpochMs = 1730350004000L,
+            durationSeconds = 0L
+        )
+        val shortOutgoing = CallEvent(
+            id = "call_evt_105_short",
+            rawNumber = "+919876543212",
+            normalizedNumber = "+919876543212",
+            direction = CallDirection.OUTGOING,
+            startTimeEpochMs = 1730350005000L,
+            endTimeEpochMs = 1730350010000L,
+            durationSeconds = 5L
+        )
+
+        assertTrue("0s outgoing dial must be rejected", callProcessingManager.processCallEvent(zeroSecOutgoing) is CallProcessingResult.RejectedNotALead)
+        assertTrue("Short (< minDuration) outgoing call must be rejected", callProcessingManager.processCallEvent(shortOutgoing) is CallProcessingResult.RejectedNotALead)
+        val allLeads = (leadRepository.getAllLeads() as AppResult.Success).data
+        assertEquals("No lead should be created for unanswered or short outgoing dials", 0, allLeads.size)
+    }
+
+    @Test
+    fun testAutoLeadCreationEnabled_answeredOutgoingCallAboveMinDuration_createsLeadAndAttachesCall() = runBlocking {
+        autoLeadCaptureConfig.setAutoLeadCreationEnabled(true)
+        autoLeadCaptureConfig.setOutgoingAutoLeadCreationEnabled(true)
+        autoLeadCaptureConfig.setMinDurationSeconds(10)
 
         val outgoingEvent = CallEvent(
             id = "call_evt_105",
@@ -293,13 +347,35 @@ class AutoLeadCreationPipelineTest {
             durationSeconds = 45L
         )
 
-        // When
-        val result = callProcessingManager.processCallEvent(outgoingEvent)
+        val mockResponse = CallReportResponse(
+            success = true,
+            callId = "srv_call_out_105",
+            leadId = "srv_lead_outbound_105",
+            autoLeadCreated = true,
+            message = "Call recorded and lead auto-created successfully"
+        )
+        mockWebServer.enqueue(
+            MockResponse()
+                .setResponseCode(201)
+                .setBody(json.encodeToString(mockResponse))
+                .addHeader("Content-Type", "application/json")
+        )
 
-        // Then: Non-lead outgoing calls must be halted at assigned-lead gate
-        assertTrue("Outgoing unknown call must be rejected", result is CallProcessingResult.RejectedNotALead)
-        val allLeads = (leadRepository.getAllLeads() as AppResult.Success).data
-        assertEquals("No lead should be created for outgoing call", 0, allLeads.size)
+        val result = callProcessingManager.processCallEvent(outgoingEvent)
+        assertTrue("Answered outgoing call >= minDuration must be recorded", result is CallProcessingResult.Recorded)
+
+        val recorded = result as CallProcessingResult.Recorded
+        assertTrue("Provisional name must identify Outbound Contact", recorded.lead.name.startsWith("Outbound Contact - "))
+        assertTrue("Notes must carry Outbound Call attribution", recorded.lead.notes.contains("Outbound Call"))
+        assertEquals(CallLog.Calls.OUTGOING_TYPE, recorded.call.callType)
+
+        val request = mockWebServer.takeRequest()
+        val requestBody = request.body.readUtf8()
+        assertTrue("Outgoing auto-lead request must include auto_create_lead=true", requestBody.contains("\"auto_create_lead\":true"))
+        assertTrue("Outgoing auto-lead request must include OUTGOING direction", requestBody.contains("\"call_direction\":\"OUTGOING\""))
+
+        val syncedLead = (leadRepository.getLeadById("srv_lead_outbound_105") as AppResult.Success).data
+        assertNotNull("Lead must be upgraded to canonical backend ID", syncedLead)
     }
 
     @Test

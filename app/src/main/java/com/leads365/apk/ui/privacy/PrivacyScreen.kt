@@ -150,6 +150,33 @@ fun PrivacyScreen(
                 }
             }
 
+            // Auto-Lead Capture Policy Card (Incoming + Answered Outgoing Calls)
+            item {
+                AutoLeadCapturePolicyCard(
+                    enabled = policy.autoLeadCaptureEnabled,
+                    outgoingEnabled = policy.autoLeadCaptureOutgoingEnabled,
+                    minDurationSeconds = policy.autoLeadMinDurationSeconds,
+                    onToggleEnabled = { newVal ->
+                        viewModel.setAutoLeadPolicy(
+                            enabled = newVal,
+                            tenantId = policy.agencyId
+                        )
+                    },
+                    onToggleOutgoingEnabled = { newVal ->
+                        viewModel.setAutoLeadPolicy(
+                            outgoingEnabled = newVal,
+                            tenantId = policy.agencyId
+                        )
+                    },
+                    onSelectMinDuration = { newDur ->
+                        viewModel.setAutoLeadPolicy(
+                            minDurationSeconds = newDur,
+                            tenantId = policy.agencyId
+                        )
+                    }
+                )
+            }
+
             // Optional WhatsApp VoIP Call Sync Card
             item {
                 WhatsAppVoipSetupCard()
@@ -410,6 +437,111 @@ private fun PauseSyncCard(
                         uncheckedTrackColor = TextTertiaryLight
                     )
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AutoLeadCapturePolicyCard(
+    enabled: Boolean,
+    outgoingEnabled: Boolean,
+    minDurationSeconds: Int,
+    onToggleEnabled: (Boolean) -> Unit,
+    onToggleOutgoingEnabled: (Boolean) -> Unit,
+    onSelectMinDuration: (Int) -> Unit
+) {
+    val durationOptions = listOf(5, 10, 15, 30)
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = LightSurface),
+        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+        shape = RoundedCornerShape(12.dp)
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Auto-Lead Capture",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp,
+                        color = Navy900
+                    )
+                    Text(
+                        text = "Create CRM leads automatically from unknown phone numbers",
+                        fontSize = 12.sp,
+                        color = TextSecondaryLight
+                    )
+                }
+                Switch(
+                    checked = enabled,
+                    onCheckedChange = onToggleEnabled,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color.White,
+                        checkedTrackColor = TealSuccess,
+                        uncheckedThumbColor = Color.White,
+                        uncheckedTrackColor = TextTertiaryLight
+                    )
+                )
+            }
+
+            if (enabled) {
+                HorizontalDivider(color = Slate50)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Answered Outgoing Calls",
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 13.sp,
+                            color = Navy900
+                        )
+                        Text(
+                            text = "Capture new leads & sync recordings when answered (${minDurationSeconds}s+)",
+                            fontSize = 11.sp,
+                            color = TextSecondaryLight
+                        )
+                    }
+                    Switch(
+                        checked = outgoingEnabled,
+                        onCheckedChange = onToggleOutgoingEnabled,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = TealSuccess,
+                            uncheckedThumbColor = Color.White,
+                            uncheckedTrackColor = TextTertiaryLight
+                        )
+                    )
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "Minimum Answered Duration",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = TextSecondaryLight
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        durationOptions.forEach { sec ->
+                            val selected = minDurationSeconds == sec
+                            FilterChip(
+                                selected = selected,
+                                onClick = { onSelectMinDuration(sec) },
+                                label = { Text("${sec}s", fontSize = 12.sp) }
+                            )
+                        }
+                    }
+                }
             }
         }
     }

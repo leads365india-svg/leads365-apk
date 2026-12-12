@@ -350,9 +350,16 @@ private class TestPolicyRepo(
     override suspend fun setAutoLeadPolicy(
         enabled: Boolean?,
         minDurationSeconds: Int?,
-        tenantId: String?
+        tenantId: String?,
+        outgoingEnabled: Boolean?
     ): AppResult<com.leads365.apk.network.models.AutoLeadPolicyData> =
-        AppResult.Success(com.leads365.apk.network.models.AutoLeadPolicyData(enabled ?: false, minDurationSeconds ?: 10))
+        AppResult.Success(
+            com.leads365.apk.network.models.AutoLeadPolicyData(
+                autoLeadCaptureEnabled = enabled ?: false,
+                autoLeadCaptureOutgoingEnabled = outgoingEnabled ?: (enabled ?: false),
+                autoLeadMinDurationSeconds = minDurationSeconds ?: 10
+            )
+        )
     override fun acknowledgeConsent() {}
     override fun isConsentAcknowledged(): Boolean = true
     override fun isRecordingSyncPaused(): Boolean = paused
