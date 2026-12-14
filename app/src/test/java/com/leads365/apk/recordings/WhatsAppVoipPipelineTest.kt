@@ -899,6 +899,240 @@ class WhatsAppVoipPipelineTest {
         assertEquals("srv_lead_wa_out_1", upgradedTask?.leadId)
     }
 
+    @Test
+    fun `overlapping WhatsApp Business outgoing captures deduplicate to one CallEntity, one UploadTaskEntity, one LeadEntity, and one reportCall`() = runBlocking {
+        val autoConfig = com.leads365.apk.calls.AutoLeadCaptureConfig(context).apply {
+            setAutoLeadCreationEnabled(true, "tenant_wa_01")
+            setOutgoingAutoLeadCreationEnabled(true, "tenant_wa_01")
+            setMinDurationSeconds(5, "tenant_wa_01")
+        }
+        val autoEnqueueHelper = VoipCallEnqueueHelper(
+            context = context,
+            callRepository = callRepository,
+            uploadQueueRepository = uploadQueueRepository,
+            leadDao = database.leadDao(),
+            policyRepository = policyRepository,
+            tokenProvider = tokenProvider,
+            workManagerScheduler = scheduler,
+            phoneNumberNormalizer = PhoneNumberNormalizer("IN"),
+            autoLeadCaptureConfig = autoConfig
+        )
+
+        val baseStart = 1732640000000L
+        val file1 = File(voipDir, "WA_9509009873_$baseStart.m4a").apply {
+            writeBytes(ByteArray(16384) { 0x31 })
+        }
+        val file2 = File(voipDir, "WA_9509009873_${baseStart + 4000L}.m4a").apply {
+            writeBytes(ByteArray(4096) { 0x32 })
+        }
+
+        // First capture creates the call, provisional Outbound Call lead, and upload task
+        val firstEnqueued = autoEnqueueHelper.enqueueVoipRecording(
+            callerIdentifier = "+91 95090 09873",
+            sourceApp = "com.whatsapp.w4b",
+            file = file1,
+            startTimeMs = baseStart,
+            durationSec = 29,
+            callType = android.provider.CallLog.Calls.OUTGOING_TYPE
+        )
+        assertTrue("First capture must enqueue cleanly", firstEnqueued)
+
+        // Second overlapping capture for the exact same WhatsApp Business call must be merged & suppressed
+        val secondEnqueued = autoEnqueueHelper.enqueueVoipRecording(
+            callerIdentifier = "+91 95090 09873",
+            sourceApp = "com.whatsapp.w4b",
+            file = file2,
+            startTimeMs = baseStart + 4000L,
+            durationSec = 29,
+            callType = android.provider.CallLog.Calls.OUTGOING_TYPE
+        )
+        assertFalse("Second overlapping capture must merge without creating a duplicate", secondEnqueued)
+        assertTrue("Primary larger audio file must be preserved", file1.exists())
+        assertFalse("Redundant duplicate audio file must be deleted", file2.exists())
+
+        val allCalls = database.callDao().getRecentCalls(20)
+        assertEquals("Exactly ONE CallEntity must exist", 1, allCalls.size)
+        val singleCall = allCalls.single()
+        assertTrue("Single call must retain Auto-captured Outbound Call note", singleCall.notes?.contains("Auto-captured from answered outgoing call (29s) [Outbound Call]") == true)
+        assertTrue("Single call must be linked to provisional lead", singleCall.leadId?.startsWith("lead_auto_") == true)
+        assertEquals(file1.name, singleCall.recordingFileName)
+
+        val allLeads = database.leadDao().getAllLeads()
+        assertEquals("Exactly ONE provisional LeadEntity must exist", 1, allLeads.size)
+
+        val allTasks = database.uploadTaskDao().getTasksByStatus(UploadTaskEntity.STATE_FILE_FOUND)
+        assertEquals("Exactly ONE UploadTaskEntity must exist", 1, allTasks.size)
+        assertEquals(singleCall.clientCallId, allTasks.single().callId)
+        assertEquals(singleCall.leadId, allTasks.single().leadId)
+        assertEquals("WorkManager must only be scheduled once", 1, scheduler.scheduledUploads.size)
+
+        // Sync pending calls to backend: strictly ONE reportCallToBackend request with auto_create_lead = true
+        val capturedRequests = mutableListOf<CallReportRequest>()
+        val mockApi = object : CallApiService {
+            override suspend fun reportCall(request: CallReportRequest): CallReportResponse {
+                capturedRequests.add(request)
+                return CallReportResponse(
+                    success = true,
+                    callId = "srv_wa_dedup_1",
+                    leadId = "srv_lead_dedup_1",
+                    autoLeadCreated = true
+                )
+            }
+        }
+        val repo = CallRepositoryImpl(
+            callDao = database.callDao(),
+            callApiService = mockApi,
+            tokenProvider = tokenProvider,
+            uploadTaskDao = database.uploadTaskDao(),
+            recordingDiscoveryCoordinatorProvider = null,
+            context = context,
+            directCoordinator = null,
+            leadDao = database.leadDao()
+        )
+        val syncResult = repo.syncPendingCallsToBackend()
+        assertTrue(syncResult is AppResult.Success)
+        assertEquals("Exactly ONE reportCallToBackend request must be sent", 1, capturedRequests.size)
+        assertEquals(true, capturedRequests.single().autoCreateLead)
+        assertEquals("whatsapp_voip", capturedRequests.single().source)
+        assertEquals("com.whatsapp.w4b", capturedRequests.single().sourceApp)
+    }
+
+    @Test
+    fun `overlapping WhatsApp capture upgrades an earlier unlinked short capture to auto-lead and larger recording without duplicating`() = runBlocking {
+        val autoConfig = com.leads365.apk.calls.AutoLeadCaptureConfig(context).apply {
+            setAutoLeadCreationEnabled(true, "tenant_wa_01")
+            setOutgoingAutoLeadCreationEnabled(true, "tenant_wa_01")
+            setMinDurationSeconds(5, "tenant_wa_01")
+        }
+        val autoEnqueueHelper = VoipCallEnqueueHelper(
+            context = context,
+            callRepository = callRepository,
+            uploadQueueRepository = uploadQueueRepository,
+            leadDao = database.leadDao(),
+            policyRepository = policyRepository,
+            tokenProvider = tokenProvider,
+            workManagerScheduler = scheduler,
+            phoneNumberNormalizer = PhoneNumberNormalizer("IN"),
+            autoLeadCaptureConfig = autoConfig
+        )
+
+        val baseStart = 1732650000000L
+        val shortFile = File(voipDir, "WA_short_$baseStart.m4a").apply {
+            writeBytes(ByteArray(4096) { 0x41 })
+        }
+        val fullFile = File(voipDir, "WA_full_${baseStart + 3000L}.m4a").apply {
+            writeBytes(ByteArray(24576) { 0x42 })
+        }
+
+        // First capture stopped at 3s (< minDuration 5s): creates unlinked CallEntity without auto-lead
+        assertTrue(
+            autoEnqueueHelper.enqueueVoipRecording(
+                callerIdentifier = "+91 95090 09873",
+                sourceApp = "com.whatsapp.w4b",
+                file = shortFile,
+                startTimeMs = baseStart,
+                durationSec = 3,
+                callType = android.provider.CallLog.Calls.OUTGOING_TYPE
+            )
+        )
+        val initialCall = database.callDao().getRecentCalls(10).single()
+        assertNull("Short 3s call must initially be unlinked", initialCall.leadId)
+
+        // Second overlapping capture has full 29s and larger audio file -> upgrades single CallEntity & Task
+        assertFalse(
+            autoEnqueueHelper.enqueueVoipRecording(
+                callerIdentifier = "+91 95090 09873",
+                sourceApp = "com.whatsapp.w4b",
+                file = fullFile,
+                startTimeMs = baseStart + 3000L,
+                durationSec = 29,
+                callType = android.provider.CallLog.Calls.OUTGOING_TYPE
+            )
+        )
+
+        val allCalls = database.callDao().getRecentCalls(10)
+        assertEquals("Still strictly ONE CallEntity after upgrade merge", 1, allCalls.size)
+        val merged = allCalls.single()
+        assertEquals(29L, merged.durationSeconds)
+        assertTrue("Merged call must now be linked to auto-created Outbound Call lead", merged.leadId?.startsWith("lead_auto_") == true)
+        assertTrue(merged.notes?.contains("Auto-captured from answered outgoing call (29s) [Outbound Call]") == true)
+        assertEquals(fullFile.name, merged.recordingFileName)
+        assertFalse("Superseded smaller file must be deleted", shortFile.exists())
+        assertTrue("Upgraded larger file must be retained", fullFile.exists())
+
+        val allTasks = database.uploadTaskDao().getTasksByStatus(UploadTaskEntity.STATE_FILE_FOUND)
+        assertEquals("Still strictly ONE UploadTaskEntity", 1, allTasks.size)
+        assertEquals(merged.clientCallId, allTasks.single().callId)
+        assertEquals(merged.leadId, allTasks.single().leadId)
+        assertEquals(fullFile.name, allTasks.single().fileName)
+    }
+
+    @Test
+    fun `WhatsAppCallAccessibilityService and VoipRecordingService suppress rapid duplicate restarts within cooldown`() {
+        val stopAt = 1_732_660_000_000L
+
+        assertTrue(
+            "Accessibility service must suppress rapid restart for same caller within 6s cooldown",
+            WhatsAppCallAccessibilityService.shouldSuppressRestartAfterStop(
+                nowMs = stopAt + 1_500L,
+                lastStoppedAtMs = stopAt,
+                lastStoppedCaller = "+91 95090 09873",
+                lastStoppedPackage = "com.whatsapp.w4b",
+                candidateCaller = "9509009873",
+                candidatePackage = "com.whatsapp.w4b"
+            )
+        )
+        assertFalse(
+            "Accessibility service must allow new call after cooldown expires",
+            WhatsAppCallAccessibilityService.shouldSuppressRestartAfterStop(
+                nowMs = stopAt + 7_000L,
+                lastStoppedAtMs = stopAt,
+                lastStoppedCaller = "+91 95090 09873",
+                lastStoppedPackage = "com.whatsapp.w4b",
+                candidateCaller = "+91 95090 09873",
+                candidatePackage = "com.whatsapp.w4b"
+            )
+        )
+        assertFalse(
+            "Accessibility service must allow immediate call to a different number",
+            WhatsAppCallAccessibilityService.shouldSuppressRestartAfterStop(
+                nowMs = stopAt + 1_500L,
+                lastStoppedAtMs = stopAt,
+                lastStoppedCaller = "+91 95090 09873",
+                lastStoppedPackage = "com.whatsapp.w4b",
+                candidateCaller = "+91 98111 22333",
+                candidatePackage = "com.whatsapp.w4b"
+            )
+        )
+
+        assertTrue(
+            "VoipRecordingService must reject duplicate restart within 5s after completion",
+            VoipRecordingService.isDuplicateRestartWithinCooldown(
+                nowMs = stopAt + 2_000L,
+                incomingStartTimeMs = stopAt + 1_800L,
+                incomingCaller = "+91 95090 09873",
+                incomingSourceApp = "com.whatsapp.w4b",
+                lastCompletedStartTimeMs = stopAt - 29_000L,
+                lastCompletedEndTimeMs = stopAt,
+                lastCompletedCaller = "+91 95090 09873",
+                lastCompletedSourceApp = "com.whatsapp.w4b"
+            )
+        )
+        assertFalse(
+            "VoipRecordingService must allow genuinely new call after cooldown",
+            VoipRecordingService.isDuplicateRestartWithinCooldown(
+                nowMs = stopAt + 10_000L,
+                incomingStartTimeMs = stopAt + 10_000L,
+                incomingCaller = "+91 95090 09873",
+                incomingSourceApp = "com.whatsapp.w4b",
+                lastCompletedStartTimeMs = stopAt - 29_000L,
+                lastCompletedEndTimeMs = stopAt,
+                lastCompletedCaller = "+91 95090 09873",
+                lastCompletedSourceApp = "com.whatsapp.w4b"
+            )
+        )
+    }
+
     private data class ScheduledUpload(
         val taskId: String,
         val fileUri: String,

@@ -101,6 +101,7 @@ class VoipRecordingService : Service() {
             isRecording = false
             isForegroundActive = false
             isRunning = false
+            isEnqueuing = false
             activeSourceIndex = -1
             callType = CallLog.Calls.OUTGOING_TYPE
             releaseRecorder()
@@ -112,8 +113,8 @@ class VoipRecordingService : Service() {
 
     private fun handleStart(intent: Intent) {
         synchronized(stopLock) {
-            if (mediaRecorder != null || isRecording) {
-                Log.w(TAG, "Recording already in progress — ignoring duplicate ACTION_START")
+            if (mediaRecorder != null || isRecording || isEnqueuing) {
+                Log.w(TAG, "Recording/enqueue already in progress — ignoring duplicate ACTION_START")
                 return
             }
         }
@@ -127,12 +128,12 @@ class VoipRecordingService : Service() {
             return
         }
 
-        callerIdentifier = intent.getStringExtra(EXTRA_CALLER)      ?: "WhatsApp Contact"
-        sourceApp        = intent.getStringExtra(EXTRA_SOURCE_APP)  ?: "com.whatsapp"
-        startTimeMs      = intent.getLongExtra(EXTRA_START_TIME, System.currentTimeMillis())
-        callType         = intent.getIntExtra(EXTRA_CALL_TYPE, CallLog.Calls.OUTGOING_TYPE)
+        val incomingCaller    = intent.getStringExtra(EXTRA_CALLER)      ?: "WhatsApp Contact"
+        val incomingSourceApp = intent.getStringExtra(EXTRA_SOURCE_APP)  ?: "com.whatsapp"
+        val incomingStartTime = intent.getLongExtra(EXTRA_START_TIME, System.currentTimeMillis())
+        val incomingCallType  = intent.getIntExtra(EXTRA_CALL_TYPE, CallLog.Calls.OUTGOING_TYPE)
 
-        // Start foreground BEFORE policy check so startForegroundService contract is always fulfilled
+        // Start foreground BEFORE policy/cooldown checks so startForegroundService contract is always fulfilled
         ensureNotificationChannel()
         try {
             val fgType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -143,7 +144,7 @@ class VoipRecordingService : Service() {
             ServiceCompat.startForeground(
                 this,
                 NOTIFICATION_ID,
-                buildNotification(callerIdentifier),
+                buildNotification(incomingCaller),
                 fgType
             )
             isForegroundActive = true
@@ -153,6 +154,27 @@ class VoipRecordingService : Service() {
             stopSelf()
             return
         }
+
+        if (isDuplicateRestartWithinCooldown(
+                nowMs = System.currentTimeMillis(),
+                incomingStartTimeMs = incomingStartTime,
+                incomingCaller = incomingCaller,
+                incomingSourceApp = incomingSourceApp,
+                lastCompletedStartTimeMs = lastCompletedStartTimeMs,
+                lastCompletedEndTimeMs = lastCompletedEndTimeMs,
+                lastCompletedCaller = lastCompletedCaller,
+                lastCompletedSourceApp = lastCompletedSourceApp
+            )
+        ) {
+            Log.i(TAG, "Ignoring rapid duplicate VoIP restart within cooldown for caller='$incomingCaller'")
+            stopForegroundAndStopSelf()
+            return
+        }
+
+        callerIdentifier = incomingCaller
+        sourceApp        = incomingSourceApp
+        startTimeMs      = incomingStartTime
+        callType         = incomingCallType
 
         // Guard: policy pause
         if (policyRepository.isRecordingSyncPaused()) {
@@ -426,6 +448,7 @@ class VoipRecordingService : Service() {
                 return
             }
 
+            isEnqueuing = true
             isRecording = false
             isRunning = false
             activeSourceIndex = -1
@@ -434,6 +457,10 @@ class VoipRecordingService : Service() {
             capturedSourceApp = sourceApp
             capturedStartTime = startTimeMs
             capturedCallType = callType
+            lastCompletedStartTimeMs = capturedStartTime
+            lastCompletedEndTimeMs = System.currentTimeMillis()
+            lastCompletedCaller = capturedCaller
+            lastCompletedSourceApp = capturedSourceApp
             callType = CallLog.Calls.OUTGOING_TYPE
             outputFile = null
             releaseRecorder()
@@ -476,6 +503,7 @@ class VoipRecordingService : Service() {
                     "Recorder failed: ${e.message}"
                 )
             } finally {
+                isEnqueuing = false
                 withContext(Dispatchers.Main) {
                     stopForegroundAndStopSelf()
                 }
@@ -562,6 +590,66 @@ class VoipRecordingService : Service() {
         @Volatile
         var isRunning: Boolean = false
             private set
+
+        @Volatile
+        var isEnqueuing: Boolean = false
+            private set
+
+        @Volatile
+        private var lastCompletedStartTimeMs: Long = 0L
+
+        @Volatile
+        private var lastCompletedEndTimeMs: Long = 0L
+
+        @Volatile
+        private var lastCompletedCaller: String = ""
+
+        @Volatile
+        private var lastCompletedSourceApp: String = ""
+
+        internal const val RESTART_COOLDOWN_MS = 5_000L
+
+        internal fun isDuplicateRestartWithinCooldown(
+            nowMs: Long,
+            incomingStartTimeMs: Long,
+            incomingCaller: String,
+            incomingSourceApp: String,
+            lastCompletedStartTimeMs: Long,
+            lastCompletedEndTimeMs: Long,
+            lastCompletedCaller: String,
+            lastCompletedSourceApp: String,
+            cooldownMs: Long = RESTART_COOLDOWN_MS
+        ): Boolean {
+            if (lastCompletedEndTimeMs <= 0L) return false
+            if (lastCompletedSourceApp.isNotBlank() && incomingSourceApp != lastCompletedSourceApp) return false
+
+            val sameCaller = run {
+                val prev = lastCompletedCaller.trim()
+                val next = incomingCaller.trim()
+                if (prev.isBlank() || next.isBlank() ||
+                    prev.equals("WhatsApp Contact", ignoreCase = true) ||
+                    next.equals("WhatsApp Contact", ignoreCase = true)
+                ) {
+                    true
+                } else if (prev.equals(next, ignoreCase = true)) {
+                    true
+                } else {
+                    val prevDigits = prev.replace(Regex("[^0-9]"), "").takeLast(10)
+                    val nextDigits = next.replace(Regex("[^0-9]"), "").takeLast(10)
+                    prevDigits.length >= 7 && prevDigits == nextDigits
+                }
+            }
+            if (!sameCaller) return false
+
+            if (incomingStartTimeMs > 0L && lastCompletedStartTimeMs > 0L &&
+                kotlin.math.abs(incomingStartTimeMs - lastCompletedStartTimeMs) <= 2_000L
+            ) {
+                return true
+            }
+
+            val sinceEndMs = nowMs - lastCompletedEndTimeMs
+            return sinceEndMs in 0L until cooldownMs
+        }
 
         internal fun nextFallbackSourceIndex(
             currentIndex: Int,

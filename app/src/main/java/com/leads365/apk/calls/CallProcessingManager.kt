@@ -157,9 +157,32 @@ class CallProcessingManager(
         }
 
         // 2. Database deduplication check (+/- 5000ms window for timestamp jitter)
-        val existingDbCall = when (val res = callRepository.findCallBySignature(normalizedNumber, callEvent.startTimeEpochMs, 5000L)) {
+        var existingDbCall = when (val res = callRepository.findCallBySignature(normalizedNumber, callEvent.startTimeEpochMs, 5000L)) {
             is AppResult.Success -> res.data
             else -> null
+        }
+        // 2b. Cross-pipeline deduplication: prevent OEM CallLog entries for WhatsApp VoIP calls from duplicating an active/recent whatsapp_voip CallEntity
+        if (existingDbCall == null) {
+            val incomingDigits = normalizer.extractLast10Digits(normalizedNumber).ifEmpty {
+                normalizer.extractLast10Digits(callEvent.rawNumber)
+            }
+            if (incomingDigits.length >= 7) {
+                val recentCalls = (callRepository.getRecentCalls(30) as? AppResult.Success)?.data.orEmpty()
+                val evStart = callEvent.startTimeEpochMs
+                val evEnd = evStart + (callEvent.durationSeconds.coerceAtLeast(1L) * 1000L)
+                existingDbCall = recentCalls.firstOrNull { candidate ->
+                    if (candidate.recordingOrigin != "whatsapp_voip") return@firstOrNull false
+                    val candDigits = normalizer.extractLast10Digits(candidate.normalizedNumber).ifEmpty {
+                        normalizer.extractLast10Digits(candidate.rawNumber)
+                    }
+                    if (candDigits != incomingDigits) return@firstOrNull false
+                    val candStart = candidate.startTimeEpochMs
+                    val candEnd = candStart + (candidate.durationSeconds.coerceAtLeast(1L) * 1000L)
+                    val overlaps = candStart <= (evEnd + 15_000L) && candEnd >= (evStart - 15_000L)
+                    val closeStart = kotlin.math.abs(candStart - evStart) <= 60_000L
+                    overlaps || closeStart
+                }
+            }
         }
         if (existingDbCall != null) {
             Log.d(TAG, "Duplicate call ignored (database): callId=${existingDbCall.clientCallId}")

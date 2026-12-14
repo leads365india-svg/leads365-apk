@@ -582,13 +582,33 @@ class CallRepositoryImpl(
                     )
                     callDao.update(updated)
                 } else if (existing == null) {
-                    // Fallback matching: signature search (phone + start time within 5000ms) scoped to matching/unset tenant
+                    // Fallback matching: signature search (phone + start time within 5000ms, or overlapping 60s window for whatsapp_voip)
                     val startTime = dto.startTimeMs ?: System.currentTimeMillis()
-                    val candidates = callDao.findCandidatesBySignature(
+                    val isWaDto = dto.source == "whatsapp_voip"
+                    val toleranceMs = if (isWaDto) 60_000L else 5_000L
+                    var candidates = callDao.findCandidatesBySignature(
                         normalizedNumber = rawPhone,
-                        minStartEpochMs = startTime - 5000L,
-                        maxStartEpochMs = startTime + 5000L
+                        minStartEpochMs = startTime - toleranceMs,
+                        maxStartEpochMs = startTime + toleranceMs
                     ).filter { effectiveTenantId == null || it.tenantId == effectiveTenantId }
+
+                    if (candidates.isEmpty() && isWaDto) {
+                        val dtoDigits = rawPhone.replace(Regex("[^0-9]"), "").takeLast(10)
+                        if (dtoDigits.length >= 7) {
+                            val dtoEnd = startTime + ((dto.durationSeconds ?: dto.duration ?: 1L).coerceAtLeast(1L) * 1000L)
+                            candidates = callDao.getRecentCalls(50).filter { cand ->
+                                cand.recordingOrigin == "whatsapp_voip" &&
+                                    (effectiveTenantId == null || cand.tenantId == effectiveTenantId) &&
+                                    cand.normalizedNumber.replace(Regex("[^0-9]"), "").takeLast(10) == dtoDigits &&
+                                    run {
+                                        val candStart = cand.startTimeEpochMs
+                                        val candEnd = candStart + (cand.durationSeconds.coerceAtLeast(1L) * 1000L)
+                                        (candStart <= dtoEnd + 15_000L && candEnd >= startTime - 15_000L) ||
+                                            kotlin.math.abs(candStart - startTime) <= 60_000L
+                                    }
+                            }
+                        }
+                    }
 
                     if (candidates.size == 1) {
                         // Unambiguous candidate match: merge server attributes into canonical existing entity

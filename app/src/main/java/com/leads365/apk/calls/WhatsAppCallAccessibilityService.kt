@@ -50,6 +50,9 @@ class WhatsAppCallAccessibilityService : AccessibilityService() {
     private var lastDirectionCueAtMs    = 0L
     private var heartbeatNoCallUiChecks = 0
     private var lastTimerNoControlsDiagMs = 0L
+    private var lastStoppedCaller       = ""
+    private var lastStoppedPackage      = ""
+    private var lastStoppedAtMs         = 0L
 
     private val audioManager: AudioManager? by lazy {
         getSystemService(Context.AUDIO_SERVICE) as? AudioManager
@@ -92,6 +95,7 @@ class WhatsAppCallAccessibilityService : AccessibilityService() {
                     serviceConfirmedRunning = true
                 } else if (serviceConfirmedRunning || System.currentTimeMillis() - callStartTimeMs >= SERVICE_STARTUP_GRACE_MS) {
                     Log.i(TAG, "VoipRecordingService stopped externally — resetting active VoIP call state")
+                    recordStopCooldown(currentCaller, currentSourceApp)
                     resetCallState()
                 }
             }
@@ -180,13 +184,34 @@ class WhatsAppCallAccessibilityService : AccessibilityService() {
         when {
             // ── Call just started (timer + end-call or active in-call controls visible — never trigger on 24h chat timestamps) ──
             !isCallActive && hasCallTimer && hasInCallControls -> {
+                val candidateCaller = callerText ?: "WhatsApp Contact"
+                val nowMs = System.currentTimeMillis()
+                if (VoipRecordingService.isRunning || VoipRecordingService.isEnqueuing) {
+                    Log.d(TAG, "Ignoring VoIP start while VoipRecordingService is still running/enqueuing")
+                    return
+                }
+                if (shouldSuppressRestartAfterStop(
+                        nowMs = nowMs,
+                        lastStoppedAtMs = lastStoppedAtMs,
+                        lastStoppedCaller = lastStoppedCaller,
+                        lastStoppedPackage = lastStoppedPackage,
+                        candidateCaller = candidateCaller,
+                        candidatePackage = pkg
+                    )
+                ) {
+                    Log.i(
+                        TAG,
+                        "Suppressing rapid duplicate VoIP start within post-stop cooldown: caller='$candidateCaller' pkg=$pkg"
+                    )
+                    return
+                }
                 isCallActive            = true
                 serviceConfirmedRunning = false
                 heartbeatNoCallUiChecks = 0
                 activePackage           = pkg
-                callStartTimeMs         = System.currentTimeMillis()
+                callStartTimeMs         = nowMs
                 currentSourceApp        = pkg
-                currentCaller           = callerText ?: "WhatsApp Contact"
+                currentCaller           = candidateCaller
                 cancelPendingStop()
                 Log.i(TAG, "VoIP call detected: caller='$currentCaller' pkg=$pkg callType=$detectedCallType")
                 WhatsAppAccessibilityHelper.appendDiagEvent(
@@ -265,6 +290,10 @@ class WhatsAppCallAccessibilityService : AccessibilityService() {
     private fun sendStopIntent(durationSec: Int) {
         val wasRecording = isRecordingStarted
         val stopCallType = detectedCallType
+        val stopCaller = currentCaller
+        val stopSourceApp = currentSourceApp
+        val stopStartTimeMs = callStartTimeMs
+        recordStopCooldown(stopCaller, stopSourceApp)
         resetCallState()
         if (!wasRecording) return
 
@@ -273,9 +302,9 @@ class WhatsAppCallAccessibilityService : AccessibilityService() {
 
         val intent = Intent(this, VoipRecordingService::class.java).apply {
             action = VoipRecordingService.ACTION_STOP
-            putExtra(VoipRecordingService.EXTRA_CALLER,       currentCaller)
-            putExtra(VoipRecordingService.EXTRA_SOURCE_APP,   currentSourceApp)
-            putExtra(VoipRecordingService.EXTRA_START_TIME,   callStartTimeMs)
+            putExtra(VoipRecordingService.EXTRA_CALLER,       stopCaller)
+            putExtra(VoipRecordingService.EXTRA_SOURCE_APP,   stopSourceApp)
+            putExtra(VoipRecordingService.EXTRA_START_TIME,   stopStartTimeMs)
             putExtra(VoipRecordingService.EXTRA_DURATION_SEC, durationSec)
             putExtra(VoipRecordingService.EXTRA_CALL_TYPE,    stopCallType)
         }
@@ -292,6 +321,12 @@ class WhatsAppCallAccessibilityService : AccessibilityService() {
         } catch (e: Exception) {
             Log.e(TAG, "Failed to stop VoipRecordingService", e)
         }
+    }
+
+    private fun recordStopCooldown(caller: String, sourcePkg: String) {
+        lastStoppedCaller = caller
+        lastStoppedPackage = sourcePkg
+        lastStoppedAtMs = System.currentTimeMillis()
     }
 
     private fun resetCallState() {
@@ -349,6 +384,7 @@ class WhatsAppCallAccessibilityService : AccessibilityService() {
                         serviceConfirmedRunning = true
                     } else if (serviceConfirmedRunning || System.currentTimeMillis() - callStartTimeMs >= SERVICE_STARTUP_GRACE_MS) {
                         Log.i(TAG, "Heartbeat: VoipRecordingService no longer running — resetting call state")
+                        recordStopCooldown(currentCaller, currentSourceApp)
                         resetCallState()
                         return
                     }
@@ -575,8 +611,39 @@ class WhatsAppCallAccessibilityService : AccessibilityService() {
         /** Cooldown for persisting "Timer seen, controls=false" diagnostic events. */
         private const val TIMER_NO_CONTROLS_DIAG_COOLDOWN_MS = 5_000L
 
+        /** Post-stop cooldown to prevent lingering hangup frames from starting a duplicate recording. */
+        internal const val POST_STOP_COOLDOWN_MS = 6_000L
+
         /** Expire unanswered/missed pre-connect INCOMING cues so later outgoing calls cannot inherit them. */
         private const val STALE_PRE_CONNECT_DIRECTION_TTL_MS = 45_000L
+
+        internal fun shouldSuppressRestartAfterStop(
+            nowMs: Long,
+            lastStoppedAtMs: Long,
+            lastStoppedCaller: String,
+            lastStoppedPackage: String,
+            candidateCaller: String,
+            candidatePackage: String,
+            cooldownMs: Long = POST_STOP_COOLDOWN_MS
+        ): Boolean {
+            if (lastStoppedAtMs <= 0L) return false
+            val elapsedMs = nowMs - lastStoppedAtMs
+            if (elapsedMs < 0L || elapsedMs >= cooldownMs) return false
+            if (lastStoppedPackage.isNotBlank() && candidatePackage != lastStoppedPackage) return false
+
+            val prev = lastStoppedCaller.trim()
+            val next = candidateCaller.trim()
+            if (prev.isBlank() || next.isBlank() ||
+                prev.equals("WhatsApp Contact", ignoreCase = true) ||
+                next.equals("WhatsApp Contact", ignoreCase = true)
+            ) {
+                return true
+            }
+            if (prev.equals(next, ignoreCase = true)) return true
+            val prevDigits = prev.replace(Regex("[^0-9]"), "").takeLast(10)
+            val nextDigits = next.replace(Regex("[^0-9]"), "").takeLast(10)
+            return prevDigits.length >= 7 && prevDigits == nextDigits
+        }
 
         /** Matches call timer strings like "0:42", "1:05", "12:34", "1:23:45". */
         private val TIMER_REGEX = Regex("""^\d{1,2}:\d{2}(:\d{2})?$""")
