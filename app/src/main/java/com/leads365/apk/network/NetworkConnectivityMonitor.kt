@@ -122,7 +122,8 @@ open class NetworkConnectivityMonitor @Inject constructor(
                 try {
                     val auth = authRepository.get()
                     if (auth.isLoggedIn()) {
-                        Log.i(TAG, "Network transition to suitable connection (wifiOnly=$wifiOnly, isWifi=$isWifi). Resuming pending uploads.")
+                        Log.i(TAG, "Network transition to suitable connection (wifiOnly=$wifiOnly, isWifi=$isWifi). Resuming pending calls & uploads.")
+                        workManagerScheduler.get().schedulePendingCallSync()
                         workManagerScheduler.get().resumePendingUploads()
                     }
                 } catch (e: Exception) {

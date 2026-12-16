@@ -239,7 +239,7 @@ fun CallsScreen(
                             } else if (item.call != null) {
                                 CallRecordCard(
                                     item = item,
-                                    onPlay = { viewModel.playRecording(item.recordingUri) },
+                                    onPlay = { viewModel.playCallRecording(item) },
                                     onUpload = { viewModel.uploadRecording(item.id) },
                                     onRetryUpload = { item.uploadTask?.let { viewModel.retryUpload(it) } ?: viewModel.uploadRecording(item.id) }
                                 )
@@ -687,7 +687,7 @@ fun RecordingSectionCard(
                 horizontalArrangement = Arrangement.End,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                if ((!item.recordingUri.isNullOrBlank() || !item.remoteRecordingUrl.isNullOrBlank()) && isReadable) {
+                if ((item.hasRecording || !item.recordingUri.isNullOrBlank() || !item.remoteRecordingUrl.isNullOrBlank()) && isReadable) {
                     OutlinedButton(
                         onClick = onPlay,
                         modifier = Modifier.heightIn(min = 48.dp),

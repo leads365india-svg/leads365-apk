@@ -255,7 +255,7 @@ fun LoginScreen(
                 Button(
                     onClick = {
                         try {
-                            val downloadIntent = Intent(Intent.ACTION_VIEW, Uri.parse("https://leads365.com/download")).apply {
+                            val downloadIntent = Intent(Intent.ACTION_VIEW, Uri.parse("https://leads365.in/download")).apply {
                                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                             }
                             context.startActivity(downloadIntent)

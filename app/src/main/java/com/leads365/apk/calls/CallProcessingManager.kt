@@ -21,6 +21,8 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
@@ -126,6 +128,7 @@ class CallProcessingManager(
     )
 
     private val processedSignatures = ConcurrentHashMap<String, Long>()
+    private val processingMutex = Mutex()
 
     private val _completedLeadCalls = MutableSharedFlow<Pair<CallEntity, LeadEntity>>(extraBufferCapacity = 10)
     val completedLeadCalls: SharedFlow<Pair<CallEntity, LeadEntity>> = _completedLeadCalls.asSharedFlow()
@@ -139,7 +142,7 @@ class CallProcessingManager(
      * 5. DNR gate: Do-Not-Record leads halted immediately.
      * 6. Eligible call persisted to Room with unique clientCallId UUID.
      */
-    suspend fun processCallEvent(callEvent: CallEvent): CallProcessingResult {
+    suspend fun processCallEvent(callEvent: CallEvent): CallProcessingResult = processingMutex.withLock {
         val now = System.currentTimeMillis()
         val normalizedNumber = normalizer.normalizeToE164(callEvent.normalizedNumber)
             ?: normalizer.normalizeToE164(callEvent.rawNumber)
@@ -147,22 +150,46 @@ class CallProcessingManager(
 
         val redactedNumber = PrivacyRedactor.redactPhoneNumber(normalizedNumber)
 
-        // 1. In-memory deduplication check
-        val memorySignature = "${normalizedNumber}_${callEvent.startTimeEpochMs}"
+        // 1. In-memory deduplication check (strictly scoped to SIM calls by callLogId or phone + startTime ± 3s)
+        val rawNativeIdEarly = callEvent.id.trim()
+        val memorySignature = if (rawNativeIdEarly.isNotBlank() && !rawNativeIdEarly.startsWith("call_")) {
+            "sim_id_${rawNativeIdEarly}"
+        } else {
+            "sim_${normalizedNumber}_${callEvent.startTimeEpochMs / 3_000L}"
+        }
         val lastSeenMemory = processedSignatures[memorySignature]
         if (lastSeenMemory != null && (now - lastSeenMemory) < DEDUPLICATION_WINDOW_MS) {
-            Log.d(TAG, "Duplicate call ignored (memory): signature=$memorySignature")
-            val existing = (callRepository.findCallBySignature(normalizedNumber, callEvent.startTimeEpochMs, 5000L) as? AppResult.Success)?.data
-            return CallProcessingResult.DuplicateIgnored(existing ?: createStubEntity(callEvent, normalizedNumber))
+            Log.d(TAG, "Duplicate SIM call ignored (memory): signature=$memorySignature")
+            val existing = (callRepository.findCallBySignature(normalizedNumber, callEvent.startTimeEpochMs, SIM_DEDUP_TOLERANCE_MS) as? AppResult.Success)?.data
+                ?.takeIf { it.recordingOrigin != "whatsapp_voip" }
+            return@withLock CallProcessingResult.DuplicateIgnored(existing ?: createStubEntity(callEvent, normalizedNumber))
         }
 
-        // 2. Database deduplication check (+/- 5000ms window for timestamp jitter)
-        var existingDbCall = when (val res = callRepository.findCallBySignature(normalizedNumber, callEvent.startTimeEpochMs, 5000L)) {
-            is AppResult.Success -> res.data
-            else -> null
+        // 2. Database deduplication check for native SIM calls:
+        //    Deduplicate strictly by callLogId or (normalizedNumber + callStartTimestamp ± 3s) against SIM calls.
+        //    A WhatsApp VoIP session must NEVER block, lock, or drop a native SIM TelephonyManager / CallLog event.
+        val installIdForDedup = tokenProvider?.getDeviceIdOrInstallId()?.trim()?.ifEmpty { null }
+        val tenantIdForDedup = tokenProvider?.getAgencyAccountId()?.trim()?.ifEmpty { null }
+        val candidateClientIdForDedup = if (!tenantIdForDedup.isNullOrBlank() && !installIdForDedup.isNullOrBlank() &&
+            rawNativeIdEarly.isNotBlank() && !rawNativeIdEarly.startsWith("call_")
+        ) {
+            "call_${tenantIdForDedup}_${installIdForDedup}_$rawNativeIdEarly"
+        } else {
+            null
         }
-        // 2b. Cross-pipeline deduplication: prevent OEM CallLog entries for WhatsApp VoIP calls from duplicating an active/recent whatsapp_voip CallEntity
+
+        var existingDbCall: CallEntity? = candidateClientIdForDedup?.let { cid ->
+            (callRepository.getByClientCallId(cid) as? AppResult.Success)?.data
+        }
         if (existingDbCall == null) {
+            existingDbCall = when (val res = callRepository.findCallBySignature(normalizedNumber, callEvent.startTimeEpochMs, SIM_DEDUP_TOLERANCE_MS)) {
+                is AppResult.Success -> res.data?.takeIf { it.recordingOrigin != "whatsapp_voip" }
+                else -> null
+            }
+        }
+        // Only suppress an Android CallLog entry if the OS explicitly tagged it as a WhatsApp VoIP PhoneAccount
+        // AND an overlapping whatsapp_voip call is already recorded. Native SIM calls are never suppressed by WhatsApp.
+        if (existingDbCall == null && isWhatsAppCallLogAccount(callEvent.simId)) {
             val incomingDigits = normalizer.extractLast10Digits(normalizedNumber).ifEmpty {
                 normalizer.extractLast10Digits(callEvent.rawNumber)
             }
@@ -187,7 +214,7 @@ class CallProcessingManager(
         if (existingDbCall != null) {
             Log.d(TAG, "Duplicate call ignored (database): callId=${existingDbCall.clientCallId}")
             processedSignatures[memorySignature] = now
-            return CallProcessingResult.DuplicateIgnored(existingDbCall)
+            return@withLock CallProcessingResult.DuplicateIgnored(existingDbCall)
         }
 
         // 3. Resolve Assigned Lead
@@ -222,7 +249,8 @@ class CallProcessingManager(
         if (matchingLead == null && BuildConfig.DEBUG) {
             val testLead = pendingCallManager.findTestLead(normalizedNumber)
             if (testLead != null) {
-                Log.i(TAG, "Resolved call to wizard test lead (DEBUG only): id=${testLead.id}, name=${testLead.name}. Syncing to Room database.")
+                val redactedLeadName = com.leads365.apk.core.PrivacyRedactor.redactPhoneNumber(testLead.name)
+                Log.i(TAG, "Resolved call to wizard test lead (DEBUG only): id=${testLead.id}, name=$redactedLeadName. Syncing to Room database.")
                 leadRepository.saveLead(testLead)
                 matchingLead = testLead
             }
@@ -242,8 +270,10 @@ class CallProcessingManager(
             !normalizedNumber.contains("private", ignoreCase = true)
 
         val isMissed = callEvent.direction == CallDirection.MISSED ||
+            callEvent.direction == CallDirection.REJECTED ||
             callEvent.callType == CallLog.Calls.MISSED_TYPE ||
-            callEvent.callType == CallLog.Calls.REJECTED_TYPE
+            callEvent.callType == CallLog.Calls.REJECTED_TYPE ||
+            callEvent.callType == CallLog.Calls.BLOCKED_TYPE
         val isOutgoing = (callEvent.direction == CallDirection.OUTGOING ||
             callEvent.callType == CallLog.Calls.OUTGOING_TYPE) && !isMissed
         val isIncoming = (callEvent.direction == CallDirection.INCOMING ||
@@ -312,10 +342,9 @@ class CallProcessingManager(
         val isUnlinkedInbound = matchingLead == null && (callEvent.direction == CallDirection.INCOMING || isMissed)
 
         if (matchingLead == null && !isUnlinkedInbound) {
-            Log.i(TAG, "GATE REJECT: Number $redactedNumber is not an assigned lead. Halting call recording pipeline.")
-            processedSignatures[memorySignature] = now
+            Log.i(TAG, "GATE REJECT: Number $redactedNumber is not an assigned lead. Halting call recording pipeline (without poisoning dedup cache).")
             cleanupOldSignatures(now)
-            return CallProcessingResult.RejectedNotALead(redactedNumber)
+            return@withLock CallProcessingResult.RejectedNotALead(redactedNumber)
         }
 
         // 5. Do-Not-Record (DNR) Gate
@@ -323,7 +352,7 @@ class CallProcessingManager(
             Log.i(TAG, "GATE REJECT: Lead id=${matchingLead.id} ($redactedNumber) is marked Do-Not-Record. Halting before recording lookup.")
             processedSignatures[memorySignature] = now
             cleanupOldSignatures(now)
-            return CallProcessingResult.RejectedDoNotRecord(matchingLead)
+            return@withLock CallProcessingResult.RejectedDoNotRecord(matchingLead)
         }
 
         // 6. Persist Eligible Call to Room with canonical deterministic clientCallId
@@ -356,7 +385,8 @@ class CallProcessingManager(
             CallDirection.INCOMING -> CallLog.Calls.INCOMING_TYPE
             CallDirection.OUTGOING -> CallLog.Calls.OUTGOING_TYPE
             CallDirection.MISSED -> CallLog.Calls.MISSED_TYPE
-            else -> if (isUnlinkedInbound) CallLog.Calls.INCOMING_TYPE else CallLog.Calls.OUTGOING_TYPE
+            CallDirection.REJECTED -> CallLog.Calls.REJECTED_TYPE
+            CallDirection.UNKNOWN -> if (isUnlinkedInbound) CallLog.Calls.INCOMING_TYPE else CallLog.Calls.OUTGOING_TYPE
         }
 
         val initialOutcome = if (isMissed) "Missed" else null
@@ -392,7 +422,7 @@ class CallProcessingManager(
         val saveResult = callRepository.recordCall(callEntity)
         if (saveResult is AppResult.Failure) {
             Log.e(TAG, "Failed to persist call record to Room: ${saveResult.error.message}")
-            return CallProcessingResult.Error("Database error persisting call: ${saveResult.error.message}")
+            return@withLock CallProcessingResult.Error("Database error persisting call: ${saveResult.error.message}")
         }
 
         processedSignatures[memorySignature] = now
@@ -435,19 +465,24 @@ class CallProcessingManager(
             _completedLeadCalls.tryEmit(Pair(finalCallEntity, matchingLead))
         }
 
-        // Trigger immediate sync to backend for eligible calls
+        // Single authoritative immediate backend report per newly recorded call (callers inspect syncStatus
+        // instead of re-invoking reportCallToBackend, preventing 2-4x duplicate HTTP requests).
+        var reportedCallEntity = finalCallEntity
         if (finalCallEntity.syncStatus == "PENDING") {
             try {
-                callRepository.reportCallToBackend(finalCallEntity.clientCallId)
+                val reportRes = callRepository.reportCallToBackend(finalCallEntity.clientCallId)
+                if (reportRes is AppResult.Success) {
+                    reportedCallEntity = finalCallEntity.copy(syncStatus = "SYNCED")
+                }
             } catch (syncErr: Exception) {
                 Log.w(TAG, "Immediate backend report for ${finalCallEntity.clientCallId} deferred: ${syncErr.message}")
             }
         }
 
-        return if (matchingLead != null) {
-            CallProcessingResult.Recorded(finalCallEntity, matchingLead, discoveryResult)
+        if (matchingLead != null) {
+            CallProcessingResult.Recorded(reportedCallEntity, matchingLead, discoveryResult)
         } else {
-            CallProcessingResult.UnlinkedIncomingRecorded(finalCallEntity, discoveryResult)
+            CallProcessingResult.UnlinkedIncomingRecorded(reportedCallEntity, discoveryResult)
         }
     }
 
@@ -470,5 +505,12 @@ class CallProcessingManager(
     companion object {
         private const val TAG = "CallProcessingManager"
         private const val DEDUPLICATION_WINDOW_MS = 900_000L // 15 minutes
+        private const val SIM_DEDUP_TOLERANCE_MS = 3_000L
+
+        internal fun isWhatsAppCallLogAccount(simId: String?): Boolean {
+            if (simId.isNullOrBlank()) return false
+            val lower = simId.lowercase()
+            return lower.contains("com.whatsapp") || lower.contains("whatsapp")
+        }
     }
 }

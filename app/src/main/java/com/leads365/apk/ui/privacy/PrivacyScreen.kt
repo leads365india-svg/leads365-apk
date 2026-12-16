@@ -558,6 +558,9 @@ private fun WhatsAppVoipSetupCard() {
     var isAccessibilityEnabled by remember {
         mutableStateOf(WhatsAppAccessibilityHelper.isWhatsAppAccessibilityEnabled(context))
     }
+    var isNotificationAccessEnabled by remember {
+        mutableStateOf(WhatsAppAccessibilityHelper.isNotificationListenerEnabled(context))
+    }
     var wasPreviouslyEnabled by remember {
         mutableStateOf(WhatsAppAccessibilityHelper.wasWhatsAppPreviouslyEnabled(context))
     }
@@ -577,6 +580,7 @@ private fun WhatsAppVoipSetupCard() {
             if (event == Lifecycle.Event.ON_RESUME) {
                 hasRecordAudio = WhatsAppAccessibilityHelper.hasRecordAudioPermission(context)
                 isAccessibilityEnabled = WhatsAppAccessibilityHelper.isWhatsAppAccessibilityEnabled(context)
+                isNotificationAccessEnabled = WhatsAppAccessibilityHelper.isNotificationListenerEnabled(context)
                 wasPreviouslyEnabled = WhatsAppAccessibilityHelper.wasWhatsAppPreviouslyEnabled(context)
                 diagEvents = WhatsAppAccessibilityHelper.getDiagEvents(context)
             }
@@ -682,6 +686,32 @@ private fun WhatsAppVoipSetupCard() {
                 }
             }
 
+            // Status Row 3: Call Notification Access
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Notification Access (Call Detection)",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = Navy900
+                )
+                Surface(
+                    shape = RoundedCornerShape(4.dp),
+                    color = if (isNotificationAccessEnabled) Emerald50 else Amber50
+                ) {
+                    Text(
+                        text = if (isNotificationAccessEnabled) "Enabled" else "Recommended",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (isNotificationAccessEnabled) Emerald700 else Amber900,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                    )
+                }
+            }
+
             if (wasPreviouslyEnabled && !isAccessibilityEnabled) {
                 Surface(
                     shape = RoundedCornerShape(8.dp),
@@ -729,6 +759,16 @@ private fun WhatsAppVoipSetupCard() {
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text("Open Accessibility Settings", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                }
+
+                if (!isNotificationAccessEnabled) {
+                    OutlinedButton(
+                        onClick = { WhatsAppAccessibilityHelper.openNotificationListenerSettings(context) },
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Enable Notification Access", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    }
                 }
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {

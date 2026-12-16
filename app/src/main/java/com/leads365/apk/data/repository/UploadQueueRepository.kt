@@ -17,6 +17,7 @@ interface UploadQueueRepository {
     suspend fun scheduleRateLimitCooldown(id: String, nextRetryAtEpochMs: Long, error: String?): AppResult<Unit> = AppResult.Success(Unit)
     suspend fun resetRetryState(id: String, status: String = UploadTaskEntity.STATUS_PENDING): AppResult<Unit> = updateStatus(id, status, null)
     suspend fun updateWorkspaceForCall(targetId: String, workspaceId: String?): AppResult<Unit> = AppResult.Success(Unit)
+    suspend fun updateCallId(oldCallId: String, newCallId: String): AppResult<Int> = AppResult.Success(0)
     suspend fun deleteTaskById(id: String): AppResult<Unit>
     suspend fun clearCompleted(): AppResult<Unit>
     suspend fun cleanExpiredTerminalTasks(retentionPeriodMs: Long = 7 * 24 * 60 * 60 * 1000L): AppResult<Int> = AppResult.Success(0)

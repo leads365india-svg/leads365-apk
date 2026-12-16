@@ -217,6 +217,7 @@ class CallStateObserver(
             return
         }
 
+        val idleTransitionMs = System.currentTimeMillis()
         activeQueryJob = scope.launch {
             try {
                 isQueryingCallLog = true
@@ -233,8 +234,9 @@ class CallStateObserver(
                     return@launch
                 }
 
-                // Up to 4 polling attempts with delays: 1000ms, 1500ms, 2000ms, 2500ms
-                val delays = listOf(1000L, 1500L, 2000L, 2500L)
+                // Wait 1500ms, then up to 2 retries at 1500ms intervals so Android finishes flushing
+                // newly ended outgoing/incoming SIM calls (never break early on older stale calls).
+                val delays = listOf(1500L, 1500L, 1500L)
                 var detectedCalls = emptyList<CallEvent>()
                 for ((index, delayMs) in delays.withIndex()) {
                     val attempt = index + 1
@@ -243,7 +245,10 @@ class CallStateObserver(
 
                     // Query for calls completed or missed in the last 5 minutes (including call-waiting missed calls)
                     detectedCalls = callLogReader.findRecentCalls(lookbackMs = 300_000L)
-                    if (detectedCalls.isNotEmpty()) break
+                    val hasFreshCallForThisIdle = detectedCalls.any { detected ->
+                        detected.endTimeEpochMs >= (idleTransitionMs - 20_000L)
+                    }
+                    if (hasFreshCallForThisIdle) break
                 }
 
                 if (detectedCalls.isEmpty()) {

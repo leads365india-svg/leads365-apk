@@ -9,34 +9,85 @@ class EncryptedTokenProvider(
     private val context: Context
 ) : TokenProvider {
 
-    private val prefs: SharedPreferences by lazy {
-        initPreferences()
+    private var cachedPrefs: SharedPreferences? = null
+    private val prefsLock = Any()
+
+    private fun getPreferences(): SharedPreferences? = synchronized(prefsLock) {
+        cachedPrefs ?: initPreferences().also { cachedPrefs = it }
     }
 
-    private fun initPreferences(): SharedPreferences {
-        return try {
-            val masterKey = MasterKey.Builder(context)
-                .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-                .build()
+    private fun createEncryptedPreferences(): SharedPreferences {
+        val masterKey = MasterKey.Builder(context)
+            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+            .build()
 
-            EncryptedSharedPreferences.create(
-                context,
-                ENCRYPTED_PREFS_NAME,
-                masterKey,
-                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
-            )
+        return EncryptedSharedPreferences.create(
+            context,
+            ENCRYPTED_PREFS_NAME,
+            masterKey,
+            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+        )
+    }
+
+    private fun clearCorruptedEncryptedPrefs(existingPrefs: SharedPreferences? = null) {
+        synchronized(prefsLock) {
+            cachedPrefs = null
+            try {
+                existingPrefs?.edit()?.clear()?.commit()
+            } catch (_: Exception) {}
+            try {
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N) {
+                    context.deleteSharedPreferences(ENCRYPTED_PREFS_NAME)
+                } else {
+                    context.getSharedPreferences(ENCRYPTED_PREFS_NAME, Context.MODE_PRIVATE)
+                        .edit()
+                        .clear()
+                        .commit()
+                }
+            } catch (_: Exception) {}
+        }
+    }
+
+    private fun initPreferences(): SharedPreferences? {
+        return try {
+            createEncryptedPreferences()
         } catch (e: Exception) {
-            android.util.Log.w("EncryptedTokenProvider", "Keystore initialization fallback: ${e.message}")
+            if (!com.leads365.apk.BuildConfig.DEBUG) {
+                android.util.Log.e(
+                    "EncryptedTokenProvider",
+                    "EncryptedSharedPreferences unavailable in release; clearing corrupted prefs for clean re-login: ${e.message}"
+                )
+                clearCorruptedEncryptedPrefs()
+                return try {
+                    createEncryptedPreferences()
+                } catch (retryErr: Exception) {
+                    android.util.Log.e(
+                        "EncryptedTokenProvider",
+                        "EncryptedSharedPreferences recovery failed in release; refusing plaintext fallback: ${retryErr.message}"
+                    )
+                    null
+                }
+            }
+            android.util.Log.w("EncryptedTokenProvider", "Keystore initialization fallback (DEBUG only): ${e.message}")
             context.getSharedPreferences(FALLBACK_PREFS_NAME, Context.MODE_PRIVATE)
         }
     }
 
     private fun safeGetString(key: String, defaultValue: String? = null): String? {
+        val currentPrefs = getPreferences() ?: return defaultValue
         return try {
-            prefs.getString(key, defaultValue)
+            currentPrefs.getString(key, defaultValue)
         } catch (e: Exception) {
-            android.util.Log.w("EncryptedTokenProvider", "Error reading key $key from encrypted prefs: ${e.message}")
+            if (!com.leads365.apk.BuildConfig.DEBUG) {
+                android.util.Log.e(
+                    "EncryptedTokenProvider",
+                    "EncryptedSharedPreferences read failed in release; clearing corrupted prefs for safe re-login: ${e.message}"
+                )
+                clearCorruptedEncryptedPrefs(currentPrefs)
+                return defaultValue
+            }
+            android.util.Log.w("EncryptedTokenProvider", "Error reading key from encrypted prefs (DEBUG only): ${e.message}")
             try {
                 context.getSharedPreferences(FALLBACK_PREFS_NAME, Context.MODE_PRIVATE).getString(key, defaultValue)
             } catch (ignored: Exception) {
@@ -46,15 +97,24 @@ class EncryptedTokenProvider(
     }
 
     private fun safeEdit(block: SharedPreferences.Editor.() -> Unit) {
+        val currentPrefs = getPreferences() ?: return
         try {
-            val editor = prefs.edit()
+            val editor = currentPrefs.edit()
             editor.block()
             val committed = editor.commit()
             if (!committed) {
                 editor.apply()
             }
         } catch (e: Exception) {
-            android.util.Log.e("EncryptedTokenProvider", "Encrypted prefs commit failed, writing to fallback: ${e.message}")
+            if (!com.leads365.apk.BuildConfig.DEBUG) {
+                android.util.Log.e(
+                    "EncryptedTokenProvider",
+                    "EncryptedSharedPreferences write failed in release; clearing corrupted prefs: ${e.message}"
+                )
+                clearCorruptedEncryptedPrefs(currentPrefs)
+                return
+            }
+            android.util.Log.e("EncryptedTokenProvider", "Encrypted prefs commit failed, writing to DEBUG fallback: ${e.message}")
             try {
                 val fallbackEditor = context.getSharedPreferences(FALLBACK_PREFS_NAME, Context.MODE_PRIVATE).edit()
                 fallbackEditor.block()
@@ -194,6 +254,15 @@ class EncryptedTokenProvider(
             remove(KEY_ACTIVE_WORKSPACE_ID)
             remove(KEY_WORKSPACES_JSON)
         }
+        try {
+            context.getSharedPreferences(FALLBACK_PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .remove(KEY_ACCESS_TOKEN)
+                .remove(KEY_REFRESH_TOKEN)
+                .remove(KEY_ACTIVE_WORKSPACE_ID)
+                .remove(KEY_WORKSPACES_JSON)
+                .apply()
+        } catch (_: Exception) {}
     }
 
     fun clearAllSession() {

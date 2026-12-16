@@ -85,6 +85,42 @@ object WhatsAppAccessibilityHelper {
     }
 
     /**
+     * Checks whether Notification Access is granted for [WhatsAppCallNotificationListener].
+     */
+    fun isNotificationListenerEnabled(context: Context): Boolean {
+        return try {
+            if (WhatsAppCallNotificationListener.isListenerConnected) return true
+            val enabledPackages = NotificationManagerCompat.getEnabledListenerPackages(context)
+            if (enabledPackages.contains(context.packageName)) return true
+            val flat = Settings.Secure.getString(
+                context.contentResolver,
+                "enabled_notification_listeners"
+            ) ?: return false
+            val expected = ComponentName(context, WhatsAppCallNotificationListener::class.java)
+            flat.split(':').any { entry ->
+                val trimmed = entry.trim()
+                trimmed.isNotEmpty() && ComponentName.unflattenFromString(trimmed) == expected
+            }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /**
+     * Opens system Notification Access Settings so the user can enable
+     * [WhatsAppCallNotificationListener] for authoritative WhatsApp call detection.
+     */
+    fun openNotificationListenerSettings(context: Context) {
+        try {
+            val intent = Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(intent)
+        } catch (_: Throwable) {
+            openAppInfoSettings(context)
+        }
+    }
+
+    /**
      * Opens system Accessibility Settings so the user can toggle
      * WhatsApp Call Assistant.
      */

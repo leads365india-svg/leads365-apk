@@ -111,6 +111,13 @@ interface CallDao {
     """)
     suspend fun updateRecording(callId: String, hasRecording: Boolean, recordingUri: String?, recordingFileName: String?, recordingFileSizeBytes: Long?): Int
 
+    @Query("""
+        UPDATE calls
+        SET remoteRecordingUrl = :remoteRecordingUrl
+        WHERE id = :callId OR clientCallId = :callId
+    """)
+    suspend fun updateRemoteRecordingUrl(callId: String, remoteRecordingUrl: String?): Int
+
     @Query("SELECT DISTINCT recordingUri FROM calls WHERE recordingUri IS NOT NULL AND recordingUri != '' AND id != :excludeCallId")
     suspend fun getClaimedRecordingUris(excludeCallId: String): List<String>
 

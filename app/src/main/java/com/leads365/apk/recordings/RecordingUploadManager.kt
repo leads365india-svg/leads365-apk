@@ -261,9 +261,16 @@ open class RecordingUploadManager @Inject constructor(
                         val isAlreadyUploaded = responseBody.contains("already uploaded", ignoreCase = true)
                         val recordingUrl = try {
                             val json = JSONObject(responseBody)
-                            if (json.has("recordingUrl") && !json.isNull("recordingUrl")) json.getString("recordingUrl") else null
+                            val dataObj = json.optJSONObject("data")
+                            listOf(
+                                json.optString("recordingUrl", ""),
+                                json.optString("remoteRecordingUrl", ""),
+                                dataObj?.optString("recordingUrl", "").orEmpty(),
+                                dataObj?.optString("remoteRecordingUrl", "").orEmpty()
+                            ).firstOrNull { it.isNotBlank() && it != "null" }
+                                ?: "/api/calls/$callId/recording"
                         } catch (e: Exception) {
-                            null
+                            "/api/calls/$callId/recording"
                         }
                         UploadExecutionResult.Success(
                             callId = callId,

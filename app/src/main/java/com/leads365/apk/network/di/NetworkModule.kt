@@ -78,39 +78,39 @@ object NetworkModule {
             }
         }
 
-        // Lazy auth service to avoid circular dependency in Authenticator
-        lateinit var authApiService: ApiService
+        // Lazy auth service to avoid circular dependency in Authenticator.
+        // Use 45s timeouts so Render cold starts never trigger false logout during token refresh.
         val refreshClient = OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(15, TimeUnit.SECONDS)
+            .connectTimeout(45, TimeUnit.SECONDS)
+            .readTimeout(45, TimeUnit.SECONDS)
+            .writeTimeout(45, TimeUnit.SECONDS)
             .build()
 
         val tokenAuthenticator = TokenAuthenticator(
             tokenProvider = tokenProvider,
             tokenRefresher = { refreshToken ->
-                try {
-                    val rawRetrofit = Retrofit.Builder()
-                        .baseUrl(baseUrl)
-                        .client(refreshClient)
-                        .addConverterFactory(json.asConverterFactory("application/json".toMediaType()))
-                        .build()
-                    val authService = rawRetrofit.create(ApiService::class.java)
-                    val refreshed = runBlocking {
-                        authService.refreshToken(TokenRefreshRequest(refreshToken))
-                    }
-                    val resolvedWs = (refreshed.activeWorkspaceId ?: refreshed.active_workspace_id)?.trim()?.ifEmpty { null }
-                    if (tokenProvider is EncryptedTokenProvider) {
-                        if (refreshed.workspaces != null) {
-                            tokenProvider.saveWorkspaces(refreshed.workspaces)
-                        }
-                        if (resolvedWs != null || refreshed.workspaces != null) {
-                            tokenProvider.saveActiveWorkspaceId(resolvedWs)
-                        }
-                    }
-                    refreshed
-                } catch (e: Exception) {
-                    null
+                val rawRetrofit = Retrofit.Builder()
+                    .baseUrl(baseUrl)
+                    .client(refreshClient)
+                    .addConverterFactory(json.asConverterFactory("application/json".toMediaType()))
+                    .build()
+                val authService = rawRetrofit.create(AuthApiService::class.java)
+                val refreshed = runBlocking {
+                    authService.refreshToken(TokenRefreshRequest(refreshToken))
                 }
+                val resolvedWs = (refreshed.activeWorkspaceId ?: refreshed.active_workspace_id)?.trim()?.ifEmpty { null }
+                if (tokenProvider is EncryptedTokenProvider) {
+                    if (refreshed.workspaces != null) {
+                        tokenProvider.saveWorkspaces(refreshed.workspaces)
+                    }
+                    if (resolvedWs != null || refreshed.workspaces != null) {
+                        tokenProvider.saveActiveWorkspaceId(resolvedWs)
+                    }
+                }
+                refreshed
+            },
+            onAuthFailed = {
+                android.util.Log.w("NetworkModule", "Session refresh explicitly rejected (401/403); tokens cleared.")
             }
         )
 

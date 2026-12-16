@@ -35,11 +35,11 @@ android {
             dimension = "environment"
             applicationIdSuffix = ".dev"
             versionNameSuffix = "-dev"
-            val defaultLiveUrl = "https://leadmanagementsystem-ji6g.onrender.com/api/"
+            val defaultLocalUrl = "http://10.0.2.2:5000/api/"
             val devBackendUrl = (project.findProperty("devBackendUrl") as? String)
                 ?: (project.findProperty("devHost") as? String)?.let { "http://${it}:5000/api/" }
                 ?: System.getenv("DEV_BACKEND_URL")
-                ?: defaultLiveUrl
+                ?: defaultLocalUrl
             val canonicalBaseUrl = if (devBackendUrl.endsWith("/")) devBackendUrl else "$devBackendUrl/"
             buildConfigField("String", "BASE_URL", "\"$canonicalBaseUrl\"")
             buildConfigField("String", "ENV_NAME", "\"dev\"")

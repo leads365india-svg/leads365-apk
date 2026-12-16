@@ -21,6 +21,25 @@ class UploadQueueRepositoryImpl @Inject constructor(
 
     override suspend fun enqueueTask(task: UploadTaskEntity): AppResult<Unit> = withContext(ioDispatcher) {
         try {
+            val callId = task.callId?.trim()?.ifEmpty { null }
+            if (callId != null) {
+                val existing = uploadTaskDao.getByCallId(callId)
+                if (existing != null && existing.id != task.id) {
+                    val activeOrCompletedStatuses = setOf(
+                        UploadTaskEntity.STATUS_PENDING,
+                        UploadTaskEntity.STATE_FILE_FOUND,
+                        UploadTaskEntity.STATE_UPLOADING,
+                        UploadTaskEntity.STATE_RETRY_WAIT,
+                        UploadTaskEntity.STATE_UPLOADED,
+                        UploadTaskEntity.STATUS_COMPLETED,
+                        UploadTaskEntity.STATE_SKIPPED_DNR,
+                        UploadTaskEntity.STATE_SKIPPED_NOT_LEAD
+                    )
+                    if (existing.status in activeOrCompletedStatuses) {
+                        return@withContext AppResult.Success(Unit)
+                    }
+                }
+            }
             uploadTaskDao.insert(task)
             AppResult.Success(Unit)
         } catch (e: Exception) {
@@ -114,6 +133,15 @@ class UploadQueueRepositoryImpl @Inject constructor(
             AppResult.Success(Unit)
         } catch (e: Exception) {
             AppResult.Failure(AppError.StorageError("Failed to update workspace for task $targetId: ${e.message}", e))
+        }
+    }
+
+    override suspend fun updateCallId(oldCallId: String, newCallId: String): AppResult<Int> = withContext(ioDispatcher) {
+        try {
+            val updated = uploadTaskDao.updateCallId(oldCallId, newCallId, System.currentTimeMillis())
+            AppResult.Success(updated)
+        } catch (e: Exception) {
+            AppResult.Failure(AppError.StorageError("Failed to remap upload task callId $oldCallId -> $newCallId: ${e.message}", e))
         }
     }
 

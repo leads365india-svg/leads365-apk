@@ -220,7 +220,13 @@ class CallLogReader(
 
                 while (cursor.moveToNext() && result.size < limit) {
                     val id = if (idCol >= 0) cursor.getString(idCol) else "call_${System.currentTimeMillis()}"
-                    val rawNum = if (numCol >= 0) cursor.getString(numCol) ?: "" else ""
+                    val rawFromCursor = if (numCol >= 0) cursor.getString(numCol) ?: "" else ""
+                    val trimmedRaw = rawFromCursor.trim()
+                    val (rawNum, normalized) = when {
+                        trimmedRaw == "-2" -> "Private Number" to "Private Number"
+                        trimmedRaw.isEmpty() || trimmedRaw == "-1" || trimmedRaw == "-3" -> "Unknown" to "Unknown"
+                        else -> trimmedRaw to (normalizer.normalizeToE164(trimmedRaw) ?: trimmedRaw)
+                    }
                     val startTime = if (dateCol >= 0) cursor.getLong(dateCol) else System.currentTimeMillis()
                     val durationSec = if (durCol >= 0) cursor.getLong(durCol) else 0L
                     val callType = if (typeCol >= 0) cursor.getInt(typeCol) else CallLog.Calls.OUTGOING_TYPE
@@ -230,11 +236,11 @@ class CallLogReader(
                         CallLog.Calls.INCOMING_TYPE -> CallDirection.INCOMING
                         CallLog.Calls.OUTGOING_TYPE -> CallDirection.OUTGOING
                         CallLog.Calls.MISSED_TYPE -> CallDirection.MISSED
-                        CallLog.Calls.REJECTED_TYPE -> CallDirection.MISSED
+                        CallLog.Calls.REJECTED_TYPE,
+                        CallLog.Calls.BLOCKED_TYPE -> CallDirection.REJECTED
                         else -> CallDirection.UNKNOWN
                     }
 
-                    val normalized = normalizer.normalizeToE164(rawNum) ?: rawNum
                     val endTime = startTime + (durationSec * 1000L)
 
                     result.add(

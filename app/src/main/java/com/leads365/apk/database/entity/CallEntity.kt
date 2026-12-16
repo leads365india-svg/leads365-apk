@@ -10,6 +10,7 @@ import androidx.room.PrimaryKey
         Index(value = ["normalizedNumber"]),
         Index(value = ["startTimeEpochMs"]),
         Index(value = ["clientCallId"], unique = true),
+        Index(value = ["syncStatus"]),
         Index(value = ["workspaceId"]),
         Index(value = ["tenantId"])
     ]

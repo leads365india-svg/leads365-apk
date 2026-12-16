@@ -14,8 +14,17 @@ interface FollowUpDao {
     @Query("SELECT * FROM follow_ups ORDER BY scheduledAtEpochMs ASC")
     fun getAllFollowUpsFlow(): Flow<List<FollowUpEntity>>
 
+    @Query("SELECT * FROM follow_ups WHERE tenantId = :tenantId OR tenantId = '' ORDER BY scheduledAtEpochMs ASC")
+    fun getAllFollowUpsForTenantFlow(tenantId: String): Flow<List<FollowUpEntity>>
+
     @Query("SELECT * FROM follow_ups WHERE status = :status ORDER BY scheduledAtEpochMs ASC")
     fun getFollowUpsByStatusFlow(status: String = FollowUpEntity.STATUS_PENDING): Flow<List<FollowUpEntity>>
+
+    @Query("SELECT * FROM follow_ups WHERE status = :status AND (tenantId = :tenantId OR tenantId = '') ORDER BY scheduledAtEpochMs ASC")
+    fun getFollowUpsByStatusForTenantFlow(
+        tenantId: String,
+        status: String = FollowUpEntity.STATUS_PENDING
+    ): Flow<List<FollowUpEntity>>
 
     @Query("SELECT * FROM follow_ups WHERE id = :id")
     suspend fun getById(id: String): FollowUpEntity?
@@ -71,4 +80,13 @@ interface FollowUpDao {
 
     @Query("DELETE FROM follow_ups WHERE id NOT IN (:validIds) AND syncStatus = 'SYNCED'")
     suspend fun deleteStaleSynced(validIds: List<String>): Int
+
+    @Query("DELETE FROM follow_ups WHERE syncStatus = 'SYNCED'")
+    suspend fun deleteSyncedFollowUps(): Int
+
+    @Query("DELETE FROM follow_ups WHERE tenantId != :tenantId")
+    suspend fun deleteFollowUpsNotForTenant(tenantId: String): Int
+
+    @Query("DELETE FROM follow_ups")
+    suspend fun clearAll(): Int
 }

@@ -217,7 +217,18 @@ class RoomDatabaseTest {
     fun `Database migration definition compiles and runs successfully`() {
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()
         val migratedDb = Room.inMemoryDatabaseBuilder(context, Leads365Database::class.java)
-            .addMigrations(Leads365Database.MIGRATION_1_2)
+            .addMigrations(
+                Leads365Database.MIGRATION_1_2,
+                Leads365Database.MIGRATION_2_3,
+                Leads365Database.MIGRATION_3_4,
+                Leads365Database.MIGRATION_4_5,
+                Leads365Database.MIGRATION_5_6,
+                Leads365Database.MIGRATION_6_7,
+                Leads365Database.MIGRATION_7_8,
+                Leads365Database.MIGRATION_8_9,
+                Leads365Database.MIGRATION_9_10,
+                Leads365Database.MIGRATION_10_11
+            )
             .allowMainThreadQueries()
             .build()
 

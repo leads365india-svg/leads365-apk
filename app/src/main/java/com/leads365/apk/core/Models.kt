@@ -6,6 +6,7 @@ enum class CallDirection {
     INCOMING,
     OUTGOING,
     MISSED,
+    REJECTED,
     UNKNOWN
 }
 

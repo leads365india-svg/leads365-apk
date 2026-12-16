@@ -9,6 +9,7 @@ import android.content.pm.PackageManager
 import androidx.core.content.ContextCompat
 import android.util.Log
 import com.leads365.apk.calls.AutoLeadCaptureConfig
+import com.leads365.apk.calls.WhatsAppCallAccessibilityService
 import com.leads365.apk.core.AppResult
 import com.leads365.apk.core.PhoneNumberNormalizer
 import com.leads365.apk.data.repository.CallRepository
@@ -122,6 +123,13 @@ class VoipCallEnqueueHelper @Inject constructor(
 
         // ── 1. File sanity check ─────────────────────────────────────────────
         if (!file.exists() || file.length() <= MIN_FILE_BYTES) {
+            runCatching { file.delete() }
+            return false
+        }
+
+        // ── 1b. Reject blacklisted static WhatsApp UI labels (defense against ghost calls) ──
+        if (WhatsAppCallAccessibilityService.isBlacklistedUiLabel(callerIdentifier)) {
+            Log.w(TAG, "Discarding ghost VoIP recording with blacklisted UI caller label: '$callerIdentifier'")
             runCatching { file.delete() }
             return false
         }

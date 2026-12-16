@@ -239,8 +239,23 @@ class RecordingUploadWorker(
             Log.w(TAG, "Proceeding without foreground promotion for upload task ${task.id}: ${e.message}")
         }
 
-        // Update status to UPLOADING and resolve latest task metadata (with canonical leadId)
-        val currentTask = (uploadQueueRepository.getTaskById(task.id) as? AppResult.Success)?.data ?: task
+        // Update status to UPLOADING and resolve latest task metadata & canonical clientCallId (handles DEFERRED_IDENTITY upgrades)
+        val reloadedTask = (uploadQueueRepository.getTaskById(task.id) as? AppResult.Success)?.data ?: task
+        val latestCallLookupId = reloadedTask.callId ?: targetCallId
+        val latestLocalCall = if (!latestCallLookupId.isNullOrBlank()) {
+            (callRepository.getCallById(latestCallLookupId) as? AppResult.Success)?.data
+                ?: (callRepository.getByClientCallId(latestCallLookupId) as? AppResult.Success)?.data
+        } else localCall
+        val canonicalCallId = latestLocalCall?.clientCallId?.takeIf { it.isNotBlank() } ?: reloadedTask.callId
+        val currentTask = if (!canonicalCallId.isNullOrBlank() && canonicalCallId != reloadedTask.callId) {
+            reloadedTask.callId?.let { oldId ->
+                uploadQueueRepository.updateCallId(oldId, canonicalCallId)
+            }
+            reloadedTask.copy(callId = canonicalCallId)
+        } else {
+            reloadedTask
+        }
+
         uploadQueueRepository.updateStatus(task.id, UploadTaskEntity.STATE_UPLOADING)
         showNotification(applicationContext, task.fileName, "Uploading call recording...")
 
@@ -267,6 +282,7 @@ class RecordingUploadWorker(
             is UploadExecutionResult.Success -> {
                 Log.i(TAG, "Upload succeeded for task ${task.id}, call ${task.callId}. AlreadyUploaded=${result.isAlreadyUploaded}")
                 uploadQueueRepository.updateStatus(task.id, UploadTaskEntity.STATE_UPLOADED)
+                var remotePersisted = false
                 task.callId?.let { cid ->
                     callRepository.updateRecordingMatch(
                         callId = cid,
@@ -275,8 +291,14 @@ class RecordingUploadWorker(
                         recordingFileName = task.fileName,
                         recordingFileSizeBytes = task.fileSizeBytes
                     )
+                    val remoteUrl = result.recordingUrl?.takeIf { it.isNotBlank() }
+                        ?: "/api/calls/$cid/recording"
+                    val urlRes = callRepository.updateRemoteRecordingUrl(cid, remoteUrl)
+                    remotePersisted = urlRes is AppResult.Success
                 }
-                deleteLocalVoipFileIfManaged(applicationContext, effectiveTask.localFileUri)
+                if (remotePersisted) {
+                    deleteLocalVoipFileIfManaged(applicationContext, effectiveTask.localFileUri)
+                }
                 showNotification(applicationContext, task.fileName, "Upload complete", isComplete = true)
                 Result.success()
             }

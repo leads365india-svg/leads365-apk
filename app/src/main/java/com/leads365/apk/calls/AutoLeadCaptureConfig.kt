@@ -98,7 +98,7 @@ class AutoLeadCaptureConfig(
      */
     fun setMinDurationSeconds(seconds: Int, tenantId: String? = null) {
         val key = getScopedKey(KEY_MIN_DURATION_SECONDS, tenantId)
-        prefs.edit().putInt(key, seconds.coerceAtLeast(1)).apply()
+        prefs.edit().putInt(key, seconds.coerceAtLeast(0)).apply()
     }
 
     companion object {

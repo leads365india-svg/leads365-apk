@@ -11,18 +11,16 @@ import retrofit2.http.POST
 
 interface ApiService {
 
+    @Deprecated("Version gating is delivered via /mobile/v1/auth/login response; retained for test compatibility.")
     @GET("version/check")
     @Headers("No-Authentication: true")
     suspend fun checkAppVersion(): AppVersionResponse
 
-    @POST("auth/refresh")
+    @POST("mobile/v1/auth/refresh")
     @Headers("No-Authentication: true")
     suspend fun refreshToken(@Body request: TokenRefreshRequest): TokenResponse
 
     @GET("health")
     @Headers("No-Authentication: true")
     suspend fun checkHealth(): HealthResponse
-
-    @GET("user/profile")
-    suspend fun getProfile(): HealthResponse
 }

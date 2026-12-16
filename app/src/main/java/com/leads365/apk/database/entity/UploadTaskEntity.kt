@@ -9,6 +9,7 @@ import androidx.room.PrimaryKey
     indices = [
         Index(value = ["status"]),
         Index(value = ["callId"]),
+        Index(value = ["localFileUri"]),
         Index(value = ["updatedAtEpochMs"]),
         Index(value = ["tenantId"]),
         Index(value = ["workspaceId"])
@@ -25,7 +26,7 @@ data class UploadTaskEntity(
     val sha256Hash: String? = null,
     val status: String = STATUS_PENDING,
     val retryCount: Int = 0,
-    val maxRetries: Int = 3,
+    val maxRetries: Int = 6,
     val lastError: String? = null,
     val createdAtEpochMs: Long = System.currentTimeMillis(),
     val updatedAtEpochMs: Long = System.currentTimeMillis(),

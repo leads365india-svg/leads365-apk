@@ -4,6 +4,7 @@ import com.leads365.apk.network.models.DeviceRegisterRequest
 import com.leads365.apk.network.models.DeviceRegisterResponse
 import com.leads365.apk.network.models.LoginRequest
 import com.leads365.apk.network.models.LoginResponse
+import com.leads365.apk.network.models.LogoutRequest
 import com.leads365.apk.network.models.PushTokenRequest
 import com.leads365.apk.network.models.PushTokenResponse
 import com.leads365.apk.network.models.TokenRefreshRequest
@@ -37,7 +38,9 @@ interface AuthApiService {
     ): TokenResponse
 
     @POST("mobile/v1/auth/logout")
-    suspend fun logout(): LoginResponse
+    suspend fun logout(
+        @Body request: LogoutRequest = LogoutRequest()
+    ): LoginResponse
 
     @POST("mobile/v1/heartbeat")
     suspend fun sendHeartbeat(

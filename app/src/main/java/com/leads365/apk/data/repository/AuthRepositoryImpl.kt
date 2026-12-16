@@ -26,6 +26,7 @@ import kotlinx.coroutines.withContext
 import android.content.Context
 import android.util.Base64
 import com.leads365.apk.database.dao.CallDao
+import com.leads365.apk.database.dao.FollowUpDao
 import com.leads365.apk.database.dao.LeadDao
 import com.leads365.apk.database.dao.UploadTaskDao
 import com.leads365.apk.work.WorkManagerScheduler
@@ -45,7 +46,8 @@ class AuthRepositoryImpl(
     private val uploadTaskDao: UploadTaskDao? = null,
     private var ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val context: Context? = null,
-    private val workManagerScheduler: WorkManagerScheduler? = null
+    private val workManagerScheduler: WorkManagerScheduler? = null,
+    private val followUpDao: FollowUpDao? = null
 ) : AuthRepository {
 
     @Inject
@@ -56,7 +58,8 @@ class AuthRepositoryImpl(
         callDao: CallDao,
         uploadTaskDao: UploadTaskDao,
         @ApplicationContext context: Context,
-        workManagerScheduler: WorkManagerScheduler
+        workManagerScheduler: WorkManagerScheduler,
+        followUpDao: FollowUpDao
     ) : this(
         authApiService = authApiService,
         encryptedTokenProvider = encryptedTokenProvider,
@@ -65,7 +68,8 @@ class AuthRepositoryImpl(
         uploadTaskDao = uploadTaskDao,
         ioDispatcher = Dispatchers.IO,
         context = context,
-        workManagerScheduler = workManagerScheduler
+        workManagerScheduler = workManagerScheduler,
+        followUpDao = followUpDao
     )
 
     constructor(
@@ -406,12 +410,17 @@ class AuthRepositoryImpl(
                 // 1. Cancel scheduled background uploads/syncs before clearing session
                 cancelWorkManagersSafely()
 
-                // 2. Best effort remote logout notification
+                // 2. Best effort remote logout notification (passes deviceId so backend clears FCM token)
                 try {
-                    authApiService.logout()
+                    authApiService.logout(
+                        com.leads365.apk.network.models.LogoutRequest(
+                            deviceId = encryptedTokenProvider.getDeviceId()
+                        )
+                    )
                 } catch (ignored: Exception) {
                     // Ignore network failure on logout
                 }
+                clearPlaybackCacheSafely()
 
                 // 3. Synchronously clear cached CRM leads and sync watermarks
                 try {
@@ -426,6 +435,9 @@ class AuthRepositoryImpl(
                     try {
                         uploadTaskDao?.clearAll()
                     } catch (e: Exception) {}
+                    try {
+                        followUpDao?.clearAll()
+                    } catch (e: Exception) {}
                 } else {
                     // Preserve recoverable offline calls & audio tasks strictly in quarantine (never expose to next tenant)
                     try {
@@ -434,6 +446,9 @@ class AuthRepositoryImpl(
                     } catch (e: Exception) {}
                     try {
                         uploadTaskDao?.quarantineAllNonTerminalTasks("Session logged out — pending upload preserved securely for original tenant")
+                    } catch (e: Exception) {}
+                    try {
+                        followUpDao?.deleteSyncedFollowUps()
                     } catch (e: Exception) {}
                 }
 
@@ -472,16 +487,21 @@ class AuthRepositoryImpl(
                 try {
                     uploadTaskDao?.quarantineAllNonTerminalTasks("Session invalidated — offline recording quarantined")
                 } catch (ignored: Exception) {}
+                try {
+                    followUpDao?.deleteSyncedFollowUps()
+                } catch (ignored: Exception) {}
             }
         }
     }
 
     private suspend fun isolateAndPrepareQueueForTenant(targetTenantId: String?) {
+        clearPlaybackCacheSafely()
         try {
             if (targetTenantId != null) {
                 callDao?.recoverUnambiguousLegacyCallsForTenant(targetTenantId)
                 uploadTaskDao?.recoverUnambiguousLegacyTasksForTenant(targetTenantId)
                 leadDao?.deleteLeadsNotForTenant(targetTenantId)
+                followUpDao?.deleteFollowUpsNotForTenant(targetTenantId)
                 callDao?.deleteSyncedCallsNotForTenant(targetTenantId)
                 callDao?.quarantineMismatchedCalls(
                     activeTenantId = targetTenantId,
@@ -495,6 +515,7 @@ class AuthRepositoryImpl(
                 uploadTaskDao?.restoreQuarantinedTasksForTenant(targetTenantId)
             } else {
                 leadDao?.clearAll()
+                followUpDao?.deleteSyncedFollowUps()
                 callDao?.deleteSyncedCalls()
                 callDao?.quarantinePendingCallsForLogout("Unauthenticated or tenantless session — call quarantined")
                 uploadTaskDao?.quarantineAllNonTerminalTasks("Unauthenticated or tenantless session — upload quarantined")
@@ -509,6 +530,15 @@ class AuthRepositoryImpl(
         try {
             context?.let { ctx ->
                 androidx.work.WorkManager.getInstance(ctx).cancelAllWork()
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun clearPlaybackCacheSafely() {
+        try {
+            val cacheDir = context?.let { java.io.File(it.cacheDir, "playback_cache") } ?: return
+            if (cacheDir.exists()) {
+                cacheDir.deleteRecursively()
             }
         } catch (_: Exception) {}
     }

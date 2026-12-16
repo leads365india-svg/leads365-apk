@@ -8,17 +8,16 @@ object PrivacyRedactor {
     fun redactPhoneNumber(phone: String?): String {
         if (phone.isNullOrBlank()) return "[EMPTY]"
         val trimmed = phone.trim()
-        if (trimmed.length <= 4) return "****"
+        val digitCount = trimmed.count { it.isDigit() }
+        // Only apply phone redaction when the string contains >= 7 digits;
+        // preserve non-numeric contact display names (e.g., "Rahul Sharma") untouched.
+        if (digitCount < 7) return trimmed
 
         // Keep country prefix if any, keep first 2-3 digits, mask middle, keep last 2 digits
         val digits = trimmed.filter { it.isDigit() || it == '+' }
-        return if (digits.length > 6) {
-            val prefix = digits.take(4)
-            val suffix = digits.takeLast(2)
-            "$prefix****$suffix"
-        } else {
-            "${digits.take(2)}****"
-        }
+        val prefix = digits.take(4)
+        val suffix = digits.takeLast(2)
+        return "$prefix****$suffix"
     }
 
     fun redactFilename(filename: String?): String {

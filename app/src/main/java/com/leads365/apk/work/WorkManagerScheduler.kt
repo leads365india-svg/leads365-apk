@@ -284,6 +284,52 @@ open class WorkManagerScheduler(
         )
     }
 
+    /**
+     * Durable exponential-backoff retry queue for pending calls and auto-created leads
+     * when the network is offline or the backend is waking up from cold start.
+     */
+    open fun scheduleSimCallPostIdleProcessing(idleTransitionMs: Long = System.currentTimeMillis()) {
+        val request = OneTimeWorkRequestBuilder<SimCallPostIdleWorker>()
+            .setInputData(
+                workDataOf(
+                    SimCallPostIdleWorker.KEY_IDLE_TRANSITION_MS to idleTransitionMs
+                )
+            )
+            .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+            .addTag(SimCallPostIdleWorker.TAG)
+            .build()
+
+        workManager.enqueueUniqueWork(
+            SimCallPostIdleWorker.UNIQUE_WORK_NAME,
+            ExistingWorkPolicy.REPLACE,
+            request
+        )
+    }
+
+    open fun schedulePendingCallSync() {
+        val constraints = Constraints.Builder()
+            .setRequiredNetworkType(NetworkType.CONNECTED)
+            .build()
+
+        val retryRequest = OneTimeWorkRequestBuilder<LeadSyncWorker>()
+            .setConstraints(constraints)
+            .setInputData(workDataOf(LeadSyncWorker.KEY_FORCE_FULL_SYNC to false))
+            .setBackoffCriteria(
+                androidx.work.BackoffPolicy.EXPONENTIAL,
+                15,
+                TimeUnit.SECONDS
+            )
+            .addTag(LeadSyncWorker.TAG)
+            .addTag("pending_call_sync")
+            .build()
+
+        workManager.enqueueUniqueWork(
+            LeadSyncWorker.PENDING_CALL_SYNC_WORK_NAME,
+            ExistingWorkPolicy.REPLACE,
+            retryRequest
+        )
+    }
+
     open fun schedulePeriodicHeartbeat() {
         val constraints = Constraints.Builder()
             .setRequiredNetworkType(NetworkType.CONNECTED)

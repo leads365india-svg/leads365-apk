@@ -3,6 +3,7 @@ package com.leads365.apk.work
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.util.Log
 import com.leads365.apk.data.repository.AuthRepository
 import dagger.hilt.EntryPoint
@@ -54,7 +55,14 @@ class BootCompletedReceiver : BroadcastReceiver() {
             null
         }
 
-        if (auth == null || !auth.isLoggedIn()) {
+        val isLoggedIn = try {
+            auth != null && auth.isLoggedIn()
+        } catch (e: Exception) {
+            Log.e(TAG, "Unable to verify auth session on boot (Keystore/prefs unavailable); skipping rescheduling cleanly", e)
+            false
+        }
+
+        if (!isLoggedIn) {
             Log.i(TAG, "User not authenticated; skipping background task rescheduling on reboot")
             return
         }
@@ -69,13 +77,27 @@ class BootCompletedReceiver : BroadcastReceiver() {
             null
         } ?: return
 
-        Log.i(TAG, "Reboot detected for authenticated user. Rescheduling periodic lead sync, heartbeat, contacts sync, pending uploads, and starting persistent CallSyncForegroundService.")
-        scheduler.schedulePeriodicLeadSync()
-        scheduler.schedulePeriodicHeartbeat()
-        scheduler.schedulePeriodicContactsSync()
+        try {
+            Log.i(TAG, "Reboot detected for authenticated user. Rescheduling periodic lead sync, heartbeat, contacts sync, pending call sync, and pending uploads.")
+            scheduler.schedulePeriodicLeadSync()
+            scheduler.schedulePeriodicHeartbeat()
+            scheduler.schedulePeriodicContactsSync()
+            scheduler.schedulePendingCallSync()
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to schedule periodic work on boot: ${e.message}", e)
+        }
 
-        // Start persistent CallSyncForegroundService so background call tracking is immediately active
-        com.leads365.apk.calls.CallSyncForegroundService.start(context)
+        // Android 15 (API 35+) forbids starting dataSync FGS from BOOT_COMPLETED (throws ForegroundServiceStartNotAllowedException).
+        // Rely on WorkManager on API 35+; only start CallSyncForegroundService on API < 35 safely.
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            try {
+                com.leads365.apk.calls.CallSyncForegroundService.start(context)
+            } catch (e: Exception) {
+                Log.w(TAG, "Skipping CallSyncForegroundService boot start (restricted by OS): ${e.message}")
+            }
+        } else {
+            Log.i(TAG, "API 35+: skipping dataSync FGS boot start; WorkManager sync/uploads scheduled.")
+        }
 
         val pendingResult = try {
             goAsync()

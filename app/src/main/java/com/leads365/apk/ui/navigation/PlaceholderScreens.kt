@@ -76,6 +76,8 @@ fun SettingsScreen(
     val testResult by diagnosticsViewModel.testResult.collectAsState()
     val isRunning by diagnosticsViewModel.isRunning.collectAsState()
     val authState by authViewModel.authState.collectAsState()
+    val policyState by privacyViewModel.policy.collectAsState()
+    val privacyUiState by privacyViewModel.uiState.collectAsState()
 
     val currentTenantId = when (val state = authState) {
         is com.leads365.apk.data.repository.AuthState.Authenticated -> state.agency?.accountId ?: state.agency?.id
@@ -93,6 +95,13 @@ fun SettingsScreen(
         androidx.compose.runtime.mutableStateOf(
             autoLeadConfig.getMinDurationSeconds(currentTenantId)
         )
+    }
+
+    androidx.compose.runtime.LaunchedEffect(currentTenantId, policyState.lastSyncEpochMs) {
+        if (policyState.lastSyncEpochMs > 0L) {
+            isAutoLeadCreationEnabled = policyState.autoLeadCaptureEnabled
+            minDurationSeconds = policyState.autoLeadMinDurationSeconds
+        }
     }
 
     Surface(
@@ -420,14 +429,32 @@ fun SettingsScreen(
                     Switch(
                         checked = isAutoLeadCreationEnabled,
                         onCheckedChange = { enabled ->
+                            val previousEnabled = isAutoLeadCreationEnabled
                             isAutoLeadCreationEnabled = enabled
-                            autoLeadConfig.setAutoLeadCreationEnabled(enabled, currentTenantId)
-                            privacyViewModel.setAutoLeadPolicy(enabled = enabled, tenantId = currentTenantId)
+                            privacyViewModel.setAutoLeadPolicy(
+                                enabled = enabled,
+                                tenantId = currentTenantId,
+                                onResult = { ok ->
+                                    if (ok) {
+                                        autoLeadConfig.setAutoLeadCreationEnabled(enabled, currentTenantId)
+                                    } else {
+                                        isAutoLeadCreationEnabled = previousEnabled
+                                    }
+                                }
+                            )
                         },
                         colors = SwitchDefaults.colors(
                             checkedThumbColor = Color.White,
                             checkedTrackColor = Blue600
                         )
+                    )
+                }
+
+                if (!privacyUiState.errorMessage.isNullOrBlank()) {
+                    Text(
+                        text = privacyUiState.errorMessage ?: "",
+                        fontSize = 11.sp,
+                        color = Color(0xFFDC2626)
                     )
                 }
 
@@ -455,9 +482,19 @@ fun SettingsScreen(
                             val isSelected = minDurationSeconds == seconds
                             Button(
                                 onClick = {
+                                    val previousDuration = minDurationSeconds
                                     minDurationSeconds = seconds
-                                    autoLeadConfig.setMinDurationSeconds(seconds, currentTenantId)
-                                    privacyViewModel.setAutoLeadPolicy(minDurationSeconds = seconds, tenantId = currentTenantId)
+                                    privacyViewModel.setAutoLeadPolicy(
+                                        minDurationSeconds = seconds,
+                                        tenantId = currentTenantId,
+                                        onResult = { ok ->
+                                            if (ok) {
+                                                autoLeadConfig.setMinDurationSeconds(seconds, currentTenantId)
+                                            } else {
+                                                minDurationSeconds = previousDuration
+                                            }
+                                        }
+                                    )
                                 },
                                 modifier = Modifier.weight(1f).height(34.dp),
                                 shape = RoundedCornerShape(8.dp),

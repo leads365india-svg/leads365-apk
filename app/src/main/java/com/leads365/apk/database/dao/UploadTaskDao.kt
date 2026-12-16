@@ -37,6 +37,9 @@ interface UploadTaskDao {
     @Query("UPDATE upload_tasks SET workspaceId = :workspaceId, updatedAtEpochMs = :timestamp WHERE id = :targetId OR callId = :targetId")
     suspend fun updateWorkspaceForCall(targetId: String, workspaceId: String?, timestamp: Long = System.currentTimeMillis()): Int
 
+    @Query("UPDATE upload_tasks SET callId = :newCallId, updatedAtEpochMs = :timestamp WHERE callId = :oldCallId")
+    suspend fun updateCallId(oldCallId: String, newCallId: String, timestamp: Long = System.currentTimeMillis()): Int
+
     @Query("SELECT * FROM upload_tasks WHERE status = :status ORDER BY createdAtEpochMs ASC")
     suspend fun getTasksByStatus(status: String): List<UploadTaskEntity>
 
@@ -126,7 +129,7 @@ interface UploadTaskDao {
     @Query("DELETE FROM upload_tasks WHERE id = :id")
     suspend fun deleteById(id: String): Int
 
-    @Query("DELETE FROM upload_tasks WHERE status = 'COMPLETED'")
+    @Query("DELETE FROM upload_tasks WHERE status IN ('COMPLETED', 'UPLOADED')")
     suspend fun clearCompleted()
 
     @Query("DELETE FROM upload_tasks WHERE status IN ('COMPLETED', 'UPLOADED', 'FAILED_PERMANENT', 'SKIPPED_DNR', 'SKIPPED_NOT_LEAD', 'REJECTED_BY_SERVER', 'CANCELLED') AND updatedAtEpochMs < :cutoffTimestampEpochMs")

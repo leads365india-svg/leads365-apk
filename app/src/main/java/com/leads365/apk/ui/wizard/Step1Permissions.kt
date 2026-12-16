@@ -419,11 +419,15 @@ fun Step1Permissions(
         ) { granted ->
             hasRecordAudio = granted || WhatsAppAccessibilityHelper.hasRecordAudioPermission(context)
         }
+        var isNotificationAccessEnabled by remember {
+            mutableStateOf(WhatsAppAccessibilityHelper.isNotificationListenerEnabled(context))
+        }
         DisposableEffect(lifecycleOwner) {
             val observer = LifecycleEventObserver { _, event ->
                 if (event == Lifecycle.Event.ON_RESUME) {
                     hasRecordAudio = WhatsAppAccessibilityHelper.hasRecordAudioPermission(context)
                     isWhatsappA11yEnabled = WhatsAppAccessibilityHelper.isWhatsAppAccessibilityEnabled(context)
+                    isNotificationAccessEnabled = WhatsAppAccessibilityHelper.isNotificationListenerEnabled(context)
                 }
             }
             lifecycleOwner.lifecycle.addObserver(observer)
@@ -431,7 +435,7 @@ fun Step1Permissions(
                 lifecycleOwner.lifecycle.removeObserver(observer)
             }
         }
-        val whatsappReady = hasRecordAudio && isWhatsappA11yEnabled
+        val whatsappReady = hasRecordAudio && isWhatsappA11yEnabled && isNotificationAccessEnabled
 
         Surface(
             shape = RoundedCornerShape(12.dp),
@@ -509,6 +513,15 @@ fun Step1Permissions(
                             colors = ButtonDefaults.buttonColors(containerColor = Slate900)
                         ) {
                             Text("Open Accessibility Settings", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                        if (!isNotificationAccessEnabled) {
+                            OutlinedButton(
+                                onClick = { WhatsAppAccessibilityHelper.openNotificationListenerSettings(context) },
+                                modifier = Modifier.fillMaxWidth().height(38.dp),
+                                shape = RoundedCornerShape(8.dp)
+                            ) {
+                                Text("Enable Notification Access (Recommended)", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            }
                         }
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                             OutlinedButton(

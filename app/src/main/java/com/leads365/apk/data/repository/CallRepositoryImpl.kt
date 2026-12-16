@@ -195,6 +195,18 @@ class CallRepositoryImpl(
         }
     }
 
+    override suspend fun updateRemoteRecordingUrl(
+        callId: String,
+        remoteRecordingUrl: String?
+    ): AppResult<Unit> = withContext(ioDispatcher) {
+        try {
+            callDao.updateRemoteRecordingUrl(callId, remoteRecordingUrl)
+            AppResult.Success(Unit)
+        } catch (e: Exception) {
+            AppResult.Failure(AppError.StorageError("Failed to update remote recording URL: ${e.message}", e))
+        }
+    }
+
     override suspend fun getPendingSyncCalls(): AppResult<List<CallEntity>> = withContext(ioDispatcher) {
         try {
             AppResult.Success(callDao.getPendingSyncCalls())
@@ -265,11 +277,16 @@ class CallRepositoryImpl(
                 return@withContext AppResult.Failure(AppError.AuthError("Synchronization deferred: matching tenant or device identity not available"))
             }
 
-            // Same-tenant identity verified: upgrade to canonical clientCallId
-            val suffix = call.clientCallId.removePrefix("local_pending_call_")
+            // Same-tenant identity verified: upgrade to canonical clientCallId and remap any queued upload tasks
+            val oldClientCallId = call.clientCallId
+            val suffix = oldClientCallId.removePrefix("local_pending_call_")
             val canonicalClientCallId = "call_${boundTenantId}_${installId}_$suffix"
             val upgraded = call.copy(clientCallId = canonicalClientCallId, syncStatus = "PENDING", tenantId = boundTenantId)
             callDao.update(upgraded)
+            uploadTaskDao?.updateCallId(oldClientCallId, canonicalClientCallId)
+            if (call.id != oldClientCallId) {
+                uploadTaskDao?.updateCallId(call.id, canonicalClientCallId)
+            }
             call = upgraded
         }
 
@@ -277,7 +294,8 @@ class CallRepositoryImpl(
             CallLog.Calls.INCOMING_TYPE -> "INCOMING"
             CallLog.Calls.OUTGOING_TYPE -> "OUTGOING"
             CallLog.Calls.MISSED_TYPE -> "MISSED"
-            CallLog.Calls.REJECTED_TYPE -> "MISSED"
+            CallLog.Calls.REJECTED_TYPE,
+            CallLog.Calls.BLOCKED_TYPE -> "REJECTED"
             else -> if (call.callOutcome.equals("Missed", ignoreCase = true)) "MISSED" else "OUTGOING"
         }
 
@@ -288,23 +306,35 @@ class CallRepositoryImpl(
             call.notes?.contains("Unlinked") == true ||
             call.notes?.contains("Missed") == true
 
+        val autoConfig = context?.let { com.leads365.apk.calls.AutoLeadCaptureConfig(it, tokenProvider) }
+        val isInboundAutoConfigEnabled = autoConfig?.isAutoLeadCreationEnabled(activeTenantId) ?: true
+
         val isAnsweredOutgoingAuto =
             call.callType == CallLog.Calls.OUTGOING_TYPE &&
             !call.callOutcome.equals("Missed", ignoreCase = true) &&
             !call.callOutcome.equals("Rejected", ignoreCase = true) &&
-            call.durationSeconds > 0L &&
+            call.durationSeconds >= 0L &&
             (call.leadId?.startsWith("lead_auto_") == true ||
-                call.notes?.contains("Auto-captured from answered outgoing call") == true)
+                call.notes?.contains("Auto-captured from") == true)
 
-        val isAutoLead = isUnlinkedOrAuto && (
+        val isInboundAutoCandidate =
             call.callType == CallLog.Calls.INCOMING_TYPE ||
             call.callType == CallLog.Calls.MISSED_TYPE ||
             call.callType == CallLog.Calls.REJECTED_TYPE ||
-            call.callOutcome.equals("Missed", ignoreCase = true) ||
+            call.callType == CallLog.Calls.BLOCKED_TYPE ||
+            call.callOutcome.equals("Missed", ignoreCase = true)
+
+        val isAutoLead = isUnlinkedOrAuto && (
+            (isInboundAutoConfigEnabled && isInboundAutoCandidate) ||
             isAnsweredOutgoingAuto
         )
 
-        val resolvedOutcome = call.callOutcome ?: if (call.callType == CallLog.Calls.MISSED_TYPE || call.callType == CallLog.Calls.REJECTED_TYPE) "Missed" else null
+        val resolvedOutcome = call.callOutcome ?: when (call.callType) {
+            CallLog.Calls.MISSED_TYPE -> "Missed"
+            CallLog.Calls.REJECTED_TYPE,
+            CallLog.Calls.BLOCKED_TYPE -> "Rejected"
+            else -> null
+        }
 
         val isWhatsAppVoip = call.recordingOrigin == "whatsapp_voip"
 
@@ -480,6 +510,18 @@ class CallRepositoryImpl(
                     callDao.updateSyncStatus(targetCall.id, "PENDING", errorMsg)
                     return AppResult.Failure(AppError.RateLimitError(errorMsg, retryAfterSeconds = retryAfterSec, cause = err))
                 }
+                if (code == 408 || code in 500..599) {
+                    // Transient server/Render cold-start errors stay PENDING for exponential-backoff retry
+                    val errorMsg = "Transient server error $code: ${err.message()}"
+                    callDao.updateSyncStatus(targetCall.id, "PENDING", errorMsg)
+                    return AppResult.Failure(AppError.NetworkError(errorMsg, httpCode = code, cause = err))
+                }
+                if (code == 400 || code == 422) {
+                    // Permanent client validation errors (e.g. malformed/withheld phone) should not loop forever
+                    val errorMsg = "Validation rejected ($code): ${err.message()}"
+                    callDao.updateSyncStatus(targetCall.id, "FAILED_PERMANENT", errorMsg)
+                    return AppResult.Failure(AppError.NetworkError(errorMsg, httpCode = code, cause = err))
+                }
                 val errorMsg = "Server error $code: ${err.message()}"
                 callDao.updateSyncStatus(targetCall.id, "FAILED", errorMsg)
                 AppResult.Failure(AppError.NetworkError(errorMsg, httpCode = code, cause = err))
@@ -513,6 +555,7 @@ class CallRepositoryImpl(
             for (c in recentCalls) {
                 if (c.tenantId == activeTenantId &&
                     c.syncStatus != "SYNCED" &&
+                    c.syncStatus != "FAILED_PERMANENT" &&
                     c.syncStatus != CallEntity.SYNC_STATUS_QUARANTINED &&
                     pendingCalls.none { it.id == c.id || it.clientCallId == c.clientCallId }
                 ) {
@@ -563,20 +606,29 @@ class CallRepositoryImpl(
                 val rawPhone = dto.phoneNumber ?: dto.number ?: ""
                 val serverOutcome = dto.callOutcome ?: dto.outcome
                 val hasRec = dto.hasRecording || (dto.recordingFileId != null)
+                val resolvedRemoteRecUrl = dto.remoteRecordingUrl?.takeIf { it.isNotBlank() }
+                    ?: dto.recordingUrl?.takeIf { it.isNotBlank() }
+                    ?: if (hasRec) "/api/calls/${dto.id?.ifBlank { null } ?: callId}/recording" else null
                 val effectiveTenantId = dto.tenantId?.trim()?.ifEmpty { null } ?: activeTenantId
                 val effectiveWorkspaceId = dto.workspaceId?.trim()?.ifEmpty { null } ?: activeWorkspaceId
 
                 val canAdoptNullLegacy = existing?.tenantId == null &&
                     effectiveTenantId != null &&
                     existing?.clientCallId?.startsWith("call_${effectiveTenantId}_") == true
+                val resolvedOriginFromDto = dto.recordingOrigin?.takeIf { it.isNotBlank() }
+                    ?: if (dto.source == "whatsapp_voip") "whatsapp_voip" else null
                 if (existing != null && (existing.tenantId == effectiveTenantId || canAdoptNullLegacy)) {
-                    // Update existing canonical call: retain local outcome if server outcome is pending/null
+                    // Protect unsynced local offline edits (outcome, notes, follow-up, syncStatus) from being clobbered by server sync
+                    val hasUnsyncedLocalChanges = existing.syncStatus in UNSYNCED_LOCAL_STATUSES
                     val updated = existing.copy(
-                        callOutcome = serverOutcome ?: existing.callOutcome,
-                        notes = dto.notes ?: existing.notes,
+                        callOutcome = if (hasUnsyncedLocalChanges) existing.callOutcome else (serverOutcome ?: existing.callOutcome),
+                        notes = if (hasUnsyncedLocalChanges) existing.notes else (dto.notes ?: existing.notes),
+                        nextFollowUpEpochMs = if (hasUnsyncedLocalChanges) existing.nextFollowUpEpochMs else existing.nextFollowUpEpochMs,
                         hasRecording = hasRec || existing.hasRecording,
-                        recordingOrigin = if (dto.source == "whatsapp_voip") "whatsapp_voip" else existing.recordingOrigin,
-                        syncStatus = "SYNCED",
+                        localFilePath = existing.localFilePath,
+                        remoteRecordingUrl = resolvedRemoteRecUrl ?: existing.remoteRecordingUrl,
+                        recordingOrigin = resolvedOriginFromDto ?: existing.recordingOrigin,
+                        syncStatus = if (hasUnsyncedLocalChanges) existing.syncStatus else "SYNCED",
                         tenantId = existing.tenantId ?: effectiveTenantId,
                         workspaceId = existing.workspaceId ?: effectiveWorkspaceId
                     )
@@ -611,15 +663,19 @@ class CallRepositoryImpl(
                     }
 
                     if (candidates.size == 1) {
-                        // Unambiguous candidate match: merge server attributes into canonical existing entity
+                        // Unambiguous candidate match: merge server attributes while protecting unsynced offline edits
                         val candidate = candidates.first()
+                        val hasUnsyncedLocalChanges = candidate.syncStatus in UNSYNCED_LOCAL_STATUSES
                         val updated = candidate.copy(
                             clientCallId = callId,
-                            callOutcome = serverOutcome ?: candidate.callOutcome,
-                            notes = dto.notes ?: candidate.notes,
+                            callOutcome = if (hasUnsyncedLocalChanges) candidate.callOutcome else (serverOutcome ?: candidate.callOutcome),
+                            notes = if (hasUnsyncedLocalChanges) candidate.notes else (dto.notes ?: candidate.notes),
+                            nextFollowUpEpochMs = candidate.nextFollowUpEpochMs,
                             hasRecording = hasRec || candidate.hasRecording,
-                            recordingOrigin = if (dto.source == "whatsapp_voip") "whatsapp_voip" else candidate.recordingOrigin,
-                            syncStatus = "SYNCED",
+                            localFilePath = candidate.localFilePath,
+                            remoteRecordingUrl = resolvedRemoteRecUrl ?: candidate.remoteRecordingUrl,
+                            recordingOrigin = resolvedOriginFromDto ?: candidate.recordingOrigin,
+                            syncStatus = if (hasUnsyncedLocalChanges) candidate.syncStatus else "SYNCED",
                             tenantId = candidate.tenantId ?: effectiveTenantId,
                             workspaceId = candidate.workspaceId ?: effectiveWorkspaceId
                         )
@@ -648,7 +704,8 @@ class CallRepositoryImpl(
                             callOutcome = serverOutcome,
                             notes = dto.notes,
                             hasRecording = hasRec,
-                            recordingOrigin = if (dto.source == "whatsapp_voip") "whatsapp_voip" else "sim_call",
+                            remoteRecordingUrl = resolvedRemoteRecUrl,
+                            recordingOrigin = resolvedOriginFromDto ?: "sim_call",
                             syncStatus = "SYNCED",
                             createdAtEpochMs = startTime,
                             workspaceId = effectiveWorkspaceId,
@@ -771,7 +828,8 @@ class CallRepositoryImpl(
                                 CallLog.Calls.INCOMING_TYPE -> com.leads365.apk.core.CallDirection.INCOMING
                                 CallLog.Calls.OUTGOING_TYPE -> com.leads365.apk.core.CallDirection.OUTGOING
                                 CallLog.Calls.MISSED_TYPE -> com.leads365.apk.core.CallDirection.MISSED
-                                CallLog.Calls.REJECTED_TYPE -> com.leads365.apk.core.CallDirection.MISSED
+                                CallLog.Calls.REJECTED_TYPE,
+                                CallLog.Calls.BLOCKED_TYPE -> com.leads365.apk.core.CallDirection.REJECTED
                                 else -> com.leads365.apk.core.CallDirection.UNKNOWN
                             }
                         )
@@ -865,7 +923,8 @@ class CallRepositoryImpl(
                         CallLog.Calls.INCOMING_TYPE -> com.leads365.apk.core.CallDirection.INCOMING
                         CallLog.Calls.OUTGOING_TYPE -> com.leads365.apk.core.CallDirection.OUTGOING
                         CallLog.Calls.MISSED_TYPE -> com.leads365.apk.core.CallDirection.MISSED
-                        CallLog.Calls.REJECTED_TYPE -> com.leads365.apk.core.CallDirection.MISSED
+                        CallLog.Calls.REJECTED_TYPE,
+                        CallLog.Calls.BLOCKED_TYPE -> com.leads365.apk.core.CallDirection.REJECTED
                         else -> com.leads365.apk.core.CallDirection.UNKNOWN
                     }
                 )
@@ -998,5 +1057,6 @@ class CallRepositoryImpl(
 
     companion object {
         private const val TAG = "CallRepository"
+        private val UNSYNCED_LOCAL_STATUSES = setOf("PENDING", "FAILED", "DEFERRED_IDENTITY")
     }
 }

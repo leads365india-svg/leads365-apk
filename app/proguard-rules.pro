@@ -45,11 +45,12 @@
 -keep class * extends androidx.work.CoroutineWorker { *; }
 -keep class * extends androidx.work.ListenableWorker { *; }
 
-# Strip verbose and debug logs in release builds to prevent data leakage
+# Strip verbose, debug, and info logs in release builds to prevent PII leakage
 -assumenosideeffects class android.util.Log {
     public static boolean isLoggable(java.lang.String, int);
     public static int v(...);
     public static int d(...);
+    public static int i(...);
 }
 
 # WhatsApp VoIP Call Recording Services

@@ -51,10 +51,13 @@ data class CallDto(
     @SerialName("simId") val simId: String? = null,
     @SerialName("hasRecording") val hasRecording: Boolean = false,
     @SerialName("recordingFileId") val recordingFileId: String? = null,
+    @SerialName("remoteRecordingUrl") val remoteRecordingUrl: String? = null,
+    @SerialName("recordingUrl") val recordingUrl: String? = null,
     @SerialName("isUnlinked") val isUnlinked: Boolean = false,
     @SerialName("tenantId") val tenantId: String? = null,
     @SerialName("workspaceId") val workspaceId: String? = null,
-    @SerialName("source") val source: String? = null
+    @SerialName("source") val source: String? = null,
+    @SerialName("recordingOrigin") val recordingOrigin: String? = null
 )
 
 @Serializable

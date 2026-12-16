@@ -152,7 +152,9 @@ object DatabaseSecurityMigrator {
                     Leads365Database.MIGRATION_5_6,
                     Leads365Database.MIGRATION_6_7,
                     Leads365Database.MIGRATION_7_8,
-                    Leads365Database.MIGRATION_8_9
+                    Leads365Database.MIGRATION_8_9,
+                    Leads365Database.MIGRATION_9_10,
+                    Leads365Database.MIGRATION_10_11
                 )
                 .allowMainThreadQueries()
 
@@ -318,6 +320,10 @@ object DatabaseSecurityMigrator {
             val recUriIdx = cursor.getColumnIndex("recordingUri")
             val recNameIdx = cursor.getColumnIndex("recordingFileName")
             val recSizeIdx = cursor.getColumnIndex("recordingFileSizeBytes")
+            val recOriginIdx = cursor.getColumnIndex("recordingOrigin")
+            val remoteRecUrlIdx = cursor.getColumnIndex("remoteRecordingUrl")
+            val isDownloadedIdx = cursor.getColumnIndex("isDownloaded")
+            val localFilePathIdx = cursor.getColumnIndex("localFilePath")
             val createdIdx = cursor.getColumnIndex("createdAtEpochMs")
             val wsIdx = cursor.getColumnIndex("workspaceId")
             val tenantIdx = cursor.getColumnIndex("tenantId")
@@ -345,6 +351,10 @@ object DatabaseSecurityMigrator {
                         recordingUri = if (recUriIdx != -1 && !cursor.isNull(recUriIdx)) cursor.getString(recUriIdx) else null,
                         recordingFileName = if (recNameIdx != -1 && !cursor.isNull(recNameIdx)) cursor.getString(recNameIdx) else null,
                         recordingFileSizeBytes = if (recSizeIdx != -1 && !cursor.isNull(recSizeIdx)) cursor.getLong(recSizeIdx) else null,
+                        recordingOrigin = if (recOriginIdx != -1 && !cursor.isNull(recOriginIdx)) cursor.getString(recOriginIdx) else "sim_call",
+                        remoteRecordingUrl = if (remoteRecUrlIdx != -1 && !cursor.isNull(remoteRecUrlIdx)) cursor.getString(remoteRecUrlIdx) else null,
+                        isDownloaded = if (isDownloadedIdx != -1) cursor.getInt(isDownloadedIdx) == 1 else false,
+                        localFilePath = if (localFilePathIdx != -1 && !cursor.isNull(localFilePathIdx)) cursor.getString(localFilePathIdx) else null,
                         createdAtEpochMs = if (createdIdx != -1 && !cursor.isNull(createdIdx)) cursor.getLong(createdIdx) else System.currentTimeMillis(),
                         workspaceId = if (wsIdx != -1 && !cursor.isNull(wsIdx)) cursor.getString(wsIdx) else null,
                         tenantId = if (tenantIdx != -1 && !cursor.isNull(tenantIdx)) cursor.getString(tenantIdx) else null
@@ -422,6 +432,8 @@ object DatabaseSecurityMigrator {
             val sourceCallIdIdx = cursor.getColumnIndex("sourceCallId")
             val syncStatusIdx = cursor.getColumnIndex("syncStatus")
             val updatedIdx = cursor.getColumnIndex("updatedAtEpochMs")
+            val wsIdx = cursor.getColumnIndex("workspaceId")
+            val tenantIdx = cursor.getColumnIndex("tenantId")
 
             while (cursor.moveToNext()) {
                 list.add(
@@ -439,7 +451,9 @@ object DatabaseSecurityMigrator {
                         assignedTo = if (assignedIdx != -1 && !cursor.isNull(assignedIdx)) cursor.getString(assignedIdx) else "",
                         sourceCallId = if (sourceCallIdIdx != -1 && !cursor.isNull(sourceCallIdIdx)) cursor.getString(sourceCallIdIdx) else null,
                         syncStatus = if (syncStatusIdx != -1 && !cursor.isNull(syncStatusIdx)) cursor.getString(syncStatusIdx) else FollowUpEntity.SYNC_STATUS_SYNCED,
-                        updatedAtEpochMs = if (updatedIdx != -1 && !cursor.isNull(updatedIdx)) cursor.getLong(updatedIdx) else System.currentTimeMillis()
+                        updatedAtEpochMs = if (updatedIdx != -1 && !cursor.isNull(updatedIdx)) cursor.getLong(updatedIdx) else System.currentTimeMillis(),
+                        workspaceId = if (wsIdx != -1 && !cursor.isNull(wsIdx)) cursor.getString(wsIdx) else null,
+                        tenantId = if (tenantIdx != -1 && !cursor.isNull(tenantIdx)) cursor.getString(tenantIdx) else ""
                     )
                 )
             }

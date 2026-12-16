@@ -182,7 +182,8 @@ class CallSyncForegroundService : Service() {
     }
 
     private fun handleCallCompleted(call: CallEvent) {
-        Log.i(TAG, "Call completed detected in background: ${call.direction} to ${call.normalizedNumber}")
+        val redactedNumber = com.leads365.apk.core.PrivacyRedactor.redactPhoneNumber(call.normalizedNumber)
+        Log.i(TAG, "Call completed detected in background: ${call.direction} to $redactedNumber")
         serviceScope.launch {
             try {
                 val processor = callProcessingManager.get()
@@ -190,31 +191,42 @@ class CallSyncForegroundService : Service() {
                 val scheduler = workManagerScheduler.get()
 
                 val processResult = processor.processCallEvent(call)
-                val clientCallId = when (processResult) {
-                    is CallProcessingResult.Recorded -> processResult.call.clientCallId
-                    is CallProcessingResult.UnlinkedIncomingRecorded -> processResult.call.clientCallId
+                val recordedCall = when (processResult) {
+                    is CallProcessingResult.Recorded -> processResult.call
+                    is CallProcessingResult.UnlinkedIncomingRecorded -> processResult.call
                     else -> null
                 }
 
-                if (!clientCallId.isNullOrBlank()) {
-                    try {
-                        repo.reportCallToBackend(clientCallId)
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Immediate call report deferred: ${e.message}")
-                    }
+                // CallProcessingManager already executed the single immediate backend report;
+                // schedule exponential-backoff retry only if the call remains unsynced.
+                if (recordedCall != null && recordedCall.syncStatus != "SYNCED") {
+                    Log.w(TAG, "Immediate call report deferred (syncStatus=${recordedCall.syncStatus}); scheduling exponential-backoff retry")
+                    scheduler.schedulePendingCallSync()
                 }
 
-                // Trigger opportunistic call sync and recording upload resumption
+                // Trigger recording upload resumption without redundantly re-reporting the same call
                 try {
-                    repo.syncPendingCallsToBackend()
                     scheduler.resumePendingUploads()
                 } catch (e: Exception) {
-                    Log.w(TAG, "Call/recording sync error: ${e.message}")
+                    Log.w(TAG, "Recording upload resumption error: ${e.message}")
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Error handling call event in foreground service", e)
             }
         }
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        Log.w(TAG, "Android 15 FGS dataSync timeout reached (startId=$startId, fgsType=$fgsType). Stopping cleanly.")
+        try {
+            if (authRepository.isLoggedIn()) {
+                workManagerScheduler.get().schedulePeriodicLeadSync()
+                workManagerScheduler.get().schedulePendingCallSync()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Error scheduling fallback sync on FGS timeout: ${e.message}")
+        }
+        stopForegroundService(startId)
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
@@ -228,6 +240,17 @@ class CallSyncForegroundService : Service() {
 
     private fun scheduleServiceRestart() {
         try {
+            // Always schedule WorkManager sync as reliable background backup
+            workManagerScheduler.get().schedulePeriodicLeadSync()
+            workManagerScheduler.get().schedulePendingCallSync()
+
+            // Android 12+ (API 31+) restricts starting foreground services from background alarms
+            // (throws ForegroundServiceStartNotAllowedException). Only use restart alarm on API < 31.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                Log.i(TAG, "API ${Build.VERSION.SDK_INT}: skipping AlarmManager FGS restart; WorkManager background sync scheduled.")
+                return
+            }
+
             val restartIntent = Intent(applicationContext, CallSyncForegroundService::class.java).apply {
                 action = ACTION_START
             }
@@ -250,16 +273,13 @@ class CallSyncForegroundService : Service() {
             val alarmManager = getSystemService(Context.ALARM_SERVICE) as? AlarmManager
             val restartTime = SystemClock.elapsedRealtime() + 1000L
             alarmManager?.set(AlarmManager.ELAPSED_REALTIME, restartTime, restartPendingIntent)
-            Log.i(TAG, "Scheduled quick service restart alarm in 1000ms")
-
-            // Also trigger background one-time sync as backup
-            workManagerScheduler.get().triggerOneTimeLeadSync()
+            Log.i(TAG, "Scheduled quick service restart alarm in 1000ms (API < 31)")
         } catch (e: Exception) {
-            Log.w(TAG, "Failed to schedule restart alarm: ${e.message}")
+            Log.w(TAG, "Failed to schedule restart fallback: ${e.message}")
         }
     }
 
-    private fun stopForegroundService() {
+    private fun stopForegroundService(startId: Int? = null) {
         isRunning = false
         callStateObserver?.stopObserving()
         callStateObserver = null
@@ -269,7 +289,11 @@ class CallSyncForegroundService : Service() {
             @Suppress("DEPRECATION")
             stopForeground(true)
         }
-        stopSelf()
+        if (startId != null) {
+            stopSelf(startId)
+        } else {
+            stopSelf()
+        }
     }
 
     override fun onDestroy() {

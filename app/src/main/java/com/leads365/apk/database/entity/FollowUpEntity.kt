@@ -11,7 +11,8 @@ import androidx.room.PrimaryKey
         Index(value = ["scheduledAtEpochMs"]),
         Index(value = ["leadId"]),
         Index(value = ["sourceCallId"]),
-        Index(value = ["workspaceId"])
+        Index(value = ["workspaceId"]),
+        Index(value = ["tenantId"])
     ]
 )
 data class FollowUpEntity(
@@ -30,7 +31,8 @@ data class FollowUpEntity(
     val sourceCallId: String? = null,
     val syncStatus: String = SYNC_STATUS_SYNCED,
     val updatedAtEpochMs: Long = System.currentTimeMillis(),
-    val workspaceId: String? = null
+    val workspaceId: String? = null,
+    val tenantId: String = ""
 ) {
     companion object {
         const val STATUS_PENDING = "pending"

@@ -18,6 +18,8 @@ import android.util.Log
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.leads365.apk.calls.WhatsAppAccessibilityHelper
+import com.leads365.apk.calls.WhatsAppCallAccessibilityService
+import com.leads365.apk.calls.WhatsAppCallNotificationListener
 import com.leads365.apk.data.repository.PolicyRepository
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CoroutineScope
@@ -101,12 +103,15 @@ class VoipRecordingService : Service() {
             isRecording = false
             isForegroundActive = false
             isRunning = false
-            isEnqueuing = false
             activeSourceIndex = -1
             callType = CallLog.Calls.OUTGOING_TYPE
             releaseRecorder()
         }
-        serviceScope.cancel()
+        // Only cancel serviceScope immediately if no enqueue coroutine is in-flight;
+        // enqueue runs under NonCancellable and stops cleanly on completion.
+        if (!isEnqueuing) {
+            serviceScope.cancel()
+        }
     }
 
     // ── ACTION_START ────────────────────────────────────────────────────────
@@ -151,6 +156,14 @@ class VoipRecordingService : Service() {
             isRunning = true
         } catch (se: SecurityException) {
             Log.e(TAG, "startForeground SecurityException — missing FOREGROUND_SERVICE_MICROPHONE?", se)
+            WhatsAppAccessibilityHelper.appendDiagEvent(
+                this,
+                "Mic FGS blocked (SecurityException): ${se.message ?: "Android 14/15 background restriction"}"
+            )
+            isForegroundActive = false
+            isRunning = false
+            isRecording = false
+            hasVerifiedInCallUiForActiveCall = false
             stopSelf()
             return
         }
@@ -166,7 +179,8 @@ class VoipRecordingService : Service() {
                 lastCompletedSourceApp = lastCompletedSourceApp
             )
         ) {
-            Log.i(TAG, "Ignoring rapid duplicate VoIP restart within cooldown for caller='$incomingCaller'")
+            val redactedCaller = com.leads365.apk.core.PrivacyRedactor.redactPhoneNumber(incomingCaller)
+            Log.i(TAG, "Ignoring rapid duplicate VoIP restart within cooldown for caller='$redactedCaller'")
             stopForegroundAndStopSelf()
             return
         }
@@ -175,6 +189,24 @@ class VoipRecordingService : Service() {
         sourceApp        = incomingSourceApp
         startTimeMs      = incomingStartTime
         callType         = incomingCallType
+
+        // Guard: never record WhatsApp VoIP while a native SIM cellular call is active or if caller is a blacklisted UI label
+        val currentMode = try {
+            audioManager?.mode ?: AudioManager.MODE_NORMAL
+        } catch (_: Exception) {
+            AudioManager.MODE_NORMAL
+        }
+        if (currentMode == AudioManager.MODE_IN_CALL) {
+            Log.i(TAG, "Aborting VoIP capture: native SIM call (MODE_IN_CALL) is active")
+            stopForegroundAndStopSelf()
+            return
+        }
+        if (WhatsAppCallAccessibilityService.isBlacklistedUiLabel(incomingCaller)) {
+            val redactedCaller = com.leads365.apk.core.PrivacyRedactor.redactPhoneNumber(incomingCaller)
+            Log.w(TAG, "Aborting ghost VoIP capture: blacklisted UI label '$redactedCaller'")
+            stopForegroundAndStopSelf()
+            return
+        }
 
         // Guard: policy pause
         if (policyRepository.isRecordingSyncPaused()) {
@@ -279,7 +311,8 @@ class VoipRecordingService : Service() {
                 recorder.start()
                 // Reset baseline maxAmplitude latch right after start
                 runCatching { recorder.maxAmplitude }
-                Log.i(TAG, "Recording started (source=$audioSource, idx=$idx) → ${outFile.name}")
+                val redactedFile = com.leads365.apk.core.PrivacyRedactor.redactFilename(outFile.name)
+                Log.i(TAG, "Recording started (source=$audioSource, idx=$idx) → $redactedFile")
                 WhatsAppAccessibilityHelper.appendDiagEvent(this, "Recorder started (source=$audioSource)")
                 return idx
             } catch (e: IOException) {
@@ -388,21 +421,30 @@ class VoipRecordingService : Service() {
                 val elapsedSec = ((System.currentTimeMillis() - currentStartTime) / 1000L)
                     .toInt()
                     .coerceAtLeast(0)
+                val listenerBound = WhatsAppCallNotificationListener.isListenerConnected
+                val hasActiveNotif = WhatsAppCallNotificationListener.hasActiveCallNotification(
+                    pkg = sourceApp.ifBlank { null },
+                    activeCallVerified = mode == AudioManager.MODE_IN_COMMUNICATION || hasVerifiedInCallUiForActiveCall
+                )
 
                 val transition = evaluateWatchdogSample(
                     audioMode = mode,
                     sawCommunicationMode = sawCommunicationMode,
                     nonCommChecks = nonCommChecks,
-                    elapsedSec = elapsedSec
+                    elapsedSec = elapsedSec,
+                    hasActiveCallNotification = hasActiveNotif,
+                    hasVerifiedInCallUi = hasVerifiedInCallUiForActiveCall,
+                    isNotificationListenerAuthoritative = listenerBound
                 )
                 sawCommunicationMode = transition.sawCommunicationMode
                 nonCommChecks = transition.nonCommChecks
 
                 if (transition.shouldStop) {
-                    val reason = if (elapsedSec >= MAX_RECORDING_DURATION_SEC) {
-                        "safety ceiling (${MAX_RECORDING_DURATION_SEC}s) reached"
-                    } else {
-                        "VoIP audio mode ended (mode=$mode)"
+                    val reason = when {
+                        elapsedSec >= MAX_RECORDING_DURATION_SEC -> "safety ceiling (${MAX_RECORDING_DURATION_SEC}s) reached"
+                        mode == AudioManager.MODE_IN_CALL -> "native SIM call (MODE_IN_CALL) started"
+                        !hasActiveNotif -> "ongoing WhatsApp call notification disappeared"
+                        else -> "VoIP audio mode returned to MODE_NORMAL (mode=$mode)"
                     }
                     Log.i(TAG, "$reason; auto-stopping recording at ${elapsedSec}s")
                     stopCaptureAndEnqueue(elapsedSec.coerceAtLeast(1))
@@ -474,27 +516,34 @@ class VoipRecordingService : Service() {
             1
         }
 
-        // Enqueue in IO coroutine; stop foreground AFTER enqueue completes
+        // Enqueue in IO coroutine using NonCancellable so service teardown cannot drop the local recording;
+        // stop foreground AFTER enqueue completes.
         serviceScope.launch {
             try {
-                if (capturedFile != null) {
-                    val fileBytes = capturedFile.length()
-                    val enqueued = voipCallEnqueueHelper.enqueueVoipRecording(
-                        callerIdentifier = capturedCaller,
-                        sourceApp        = capturedSourceApp,
-                        file             = capturedFile,
-                        startTimeMs      = capturedStartTime,
-                        durationSec      = resolvedDurationSec,
-                        callType         = capturedCallType
-                    )
-                    WhatsAppAccessibilityHelper.appendDiagEvent(
-                        this@VoipRecordingService,
-                        if (enqueued) {
-                            "Recording enqueued ($fileBytes bytes)"
-                        } else {
-                            "Recording discarded (too short/paused/DNR)"
+                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                    if (capturedFile != null && capturedFile.exists()) {
+                        // Brief settle delay ensures MPEG-4 moov atom flush is visible on disk before size/checksum calculation
+                        if (capturedFile.length() == 0L) {
+                            delay(150L)
                         }
-                    )
+                        val fileBytes = capturedFile.length()
+                        val enqueued = voipCallEnqueueHelper.enqueueVoipRecording(
+                            callerIdentifier = capturedCaller,
+                            sourceApp        = capturedSourceApp,
+                            file             = capturedFile,
+                            startTimeMs      = capturedStartTime,
+                            durationSec      = resolvedDurationSec,
+                            callType         = capturedCallType
+                        )
+                        WhatsAppAccessibilityHelper.appendDiagEvent(
+                            this@VoipRecordingService,
+                            if (enqueued) {
+                                "Recording enqueued ($fileBytes bytes)"
+                            } else {
+                                "Recording discarded (too short/paused/DNR)"
+                            }
+                        )
+                    }
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "enqueueVoipRecording failed", e)
@@ -573,7 +622,7 @@ class VoipRecordingService : Service() {
         const val EXTRA_CALL_TYPE     = "extra_call_type"
         const val CHANNEL_ID              = "leads365_voip_capture"
         const val NOTIFICATION_ID         = 9002
-        const val WATCHDOG_POLL_INTERVAL_MS = 2_000L
+        const val WATCHDOG_POLL_INTERVAL_MS = 1_500L
         const val WATCHDOG_REQUIRED_NON_COMM_CHECKS = 2
         const val SILENCE_CHECK_DELAY_MS  = 1_500L
         const val AUDIO_SAMPLING_RATE     = 44_100
@@ -594,6 +643,9 @@ class VoipRecordingService : Service() {
         @Volatile
         var isEnqueuing: Boolean = false
             private set
+
+        @Volatile
+        internal var hasVerifiedInCallUiForActiveCall: Boolean = false
 
         @Volatile
         private var lastCompletedStartTimeMs: Long = 0L
@@ -671,7 +723,10 @@ class VoipRecordingService : Service() {
             audioMode: Int,
             sawCommunicationMode: Boolean,
             nonCommChecks: Int,
-            elapsedSec: Int
+            elapsedSec: Int,
+            hasActiveCallNotification: Boolean = true,
+            hasVerifiedInCallUi: Boolean = false,
+            isNotificationListenerAuthoritative: Boolean = false
         ): WatchdogTransition {
             if (elapsedSec >= MAX_RECORDING_DURATION_SEC) {
                 return WatchdogTransition(
@@ -680,26 +735,57 @@ class VoipRecordingService : Service() {
                     shouldStop = true
                 )
             }
-            return if (audioMode == AudioManager.MODE_IN_COMMUNICATION || audioMode == AudioManager.MODE_IN_CALL) {
-                WatchdogTransition(
-                    sawCommunicationMode = true,
-                    nonCommChecks = 0,
-                    shouldStop = false
+            // Native SIM cellular call (MODE_IN_CALL) must immediately stop any VoIP capture
+            if (audioMode == AudioManager.MODE_IN_CALL) {
+                return WatchdogTransition(
+                    sawCommunicationMode = sawCommunicationMode,
+                    nonCommChecks = WATCHDOG_REQUIRED_NON_COMM_CHECKS,
+                    shouldStop = true
                 )
-            } else if (sawCommunicationMode) {
+            }
+            // If authoritative ongoing call notification disappeared, stop within >3s regardless of audio mode
+            if (isNotificationListenerAuthoritative && !hasActiveCallNotification) {
                 val updatedChecks = nonCommChecks + 1
-                WatchdogTransition(
-                    sawCommunicationMode = true,
+                return WatchdogTransition(
+                    sawCommunicationMode = sawCommunicationMode,
                     nonCommChecks = updatedChecks,
                     shouldStop = updatedChecks >= WATCHDOG_REQUIRED_NON_COMM_CHECKS
                 )
-            } else {
-                // OEM does not expose MODE_IN_COMMUNICATION; do not stop via AudioManager alone
+            }
+            // When notification is absent AND no verified in-call UI exists, stop within >3s
+            if (!hasActiveCallNotification && !hasVerifiedInCallUi) {
+                val updatedChecks = nonCommChecks + 1
+                return WatchdogTransition(
+                    sawCommunicationMode = sawCommunicationMode,
+                    nonCommChecks = updatedChecks,
+                    shouldStop = updatedChecks >= WATCHDOG_REQUIRED_NON_COMM_CHECKS
+                )
+            }
+            return if (audioMode == AudioManager.MODE_IN_COMMUNICATION) {
                 WatchdogTransition(
-                    sawCommunicationMode = false,
+                    sawCommunicationMode = true,
                     nonCommChecks = 0,
                     shouldStop = false
                 )
+            } else {
+                // Audio mode is MODE_NORMAL:
+                // - If we previously saw MODE_IN_COMMUNICATION, audio genuinely ended -> stop after >3s.
+                // - If sawCommunicationMode == false (OEM keeps MODE_NORMAL during WhatsApp VoIP calls),
+                //   keep recording alive while an authoritative active call notification OR verified in-call UI exists.
+                if (!sawCommunicationMode && ((isNotificationListenerAuthoritative && hasActiveCallNotification) || hasVerifiedInCallUi)) {
+                    WatchdogTransition(
+                        sawCommunicationMode = false,
+                        nonCommChecks = 0,
+                        shouldStop = false
+                    )
+                } else {
+                    val updatedChecks = nonCommChecks + 1
+                    WatchdogTransition(
+                        sawCommunicationMode = sawCommunicationMode,
+                        nonCommChecks = updatedChecks,
+                        shouldStop = updatedChecks >= WATCHDOG_REQUIRED_NON_COMM_CHECKS
+                    )
+                }
             }
         }
     }

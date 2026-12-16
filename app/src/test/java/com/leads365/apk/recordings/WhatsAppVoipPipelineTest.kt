@@ -311,17 +311,50 @@ class WhatsAppVoipPipelineTest {
         assertNull(VoipRecordingService.nextFallbackSourceIndex(currentIndex = 2, maxAmplitude = 0))
         assertNull(VoipRecordingService.nextFallbackSourceIndex(currentIndex = 0, maxAmplitude = 512))
 
-        // When OEM hides MODE_IN_COMMUNICATION (sawCommunicationMode == false), watchdog must NOT auto-stop even after 6s/60s
-        for (sec in listOf(2, 6, 8, 60)) {
-            val res = VoipRecordingService.evaluateWatchdogSample(
-                audioMode = AudioManager.MODE_NORMAL,
-                sawCommunicationMode = false,
-                nonCommChecks = 0,
-                elapsedSec = sec
-            )
-            assertFalse("Must not stop at ${sec}s when sawCommunicationMode == false", res.shouldStop)
-            assertEquals(0, res.nonCommChecks)
-        }
+        // Ghost session where MODE_IN_COMMUNICATION is never entered:
+        // 1st MODE_NORMAL check increments nonCommChecks to 1 (no stop yet); 2nd check (>3s) auto-stops immediately
+        val ghost1 = VoipRecordingService.evaluateWatchdogSample(
+            audioMode = AudioManager.MODE_NORMAL,
+            sawCommunicationMode = false,
+            nonCommChecks = 0,
+            elapsedSec = 2
+        )
+        assertFalse("First MODE_NORMAL check (1.5s) waits before stopping", ghost1.shouldStop)
+        assertEquals(1, ghost1.nonCommChecks)
+        val ghost2 = VoipRecordingService.evaluateWatchdogSample(
+            audioMode = AudioManager.MODE_NORMAL,
+            sawCommunicationMode = ghost1.sawCommunicationMode,
+            nonCommChecks = ghost1.nonCommChecks,
+            elapsedSec = 4
+        )
+        assertTrue("Second consecutive MODE_NORMAL check (>3s) must stop even if sawCommunicationMode == false", ghost2.shouldStop)
+
+        // Native SIM cellular call (MODE_IN_CALL) must immediately stop any WhatsApp recording
+        val simTakeover = VoipRecordingService.evaluateWatchdogSample(
+            audioMode = AudioManager.MODE_IN_CALL,
+            sawCommunicationMode = true,
+            nonCommChecks = 0,
+            elapsedSec = 10
+        )
+        assertTrue("MODE_IN_CALL (native SIM call) must stop WhatsApp recording immediately", simTakeover.shouldStop)
+
+        // Disappeared ongoing WhatsApp call notification must stop within >3s even if audioMode reports IN_COMMUNICATION
+        val notifGone1 = VoipRecordingService.evaluateWatchdogSample(
+            audioMode = AudioManager.MODE_IN_COMMUNICATION,
+            sawCommunicationMode = true,
+            nonCommChecks = 0,
+            elapsedSec = 10,
+            hasActiveCallNotification = false
+        )
+        val notifGone2 = VoipRecordingService.evaluateWatchdogSample(
+            audioMode = AudioManager.MODE_IN_COMMUNICATION,
+            sawCommunicationMode = notifGone1.sawCommunicationMode,
+            nonCommChecks = notifGone1.nonCommChecks,
+            elapsedSec = 12,
+            hasActiveCallNotification = false
+        )
+        assertFalse(notifGone1.shouldStop)
+        assertTrue("Missing ongoing call notification for >3s must stop capture", notifGone2.shouldStop)
 
         // Active WhatsApp call sets MODE_IN_COMMUNICATION -> sawCommunicationMode = true
         val activeComm = VoipRecordingService.evaluateWatchdogSample(
@@ -1130,6 +1163,177 @@ class WhatsAppVoipPipelineTest {
                 lastCompletedCaller = "+91 95090 09873",
                 lastCompletedSourceApp = "com.whatsapp.w4b"
             )
+        )
+    }
+
+    @Test
+    fun `ghost WhatsApp Status UI labels and missing call notification are strictly blocked`() = runBlocking {
+        // 1. Strict 2-factor VoIP start gate requires BOTH ongoing call notification AND (MODE_IN_COMMUNICATION or verified in-call UI)
+        assertFalse(
+            "Must NEVER start without an active ongoing call notification",
+            WhatsAppCallAccessibilityService.shouldStartVoipCall(
+                hasActiveCallNotification = false,
+                audioMode = AudioManager.MODE_IN_COMMUNICATION,
+                hasVerifiedInCallUi = true
+            )
+        )
+        assertFalse(
+            "Must NEVER start during native SIM call (MODE_IN_CALL)",
+            WhatsAppCallAccessibilityService.shouldStartVoipCall(
+                hasActiveCallNotification = true,
+                audioMode = AudioManager.MODE_IN_CALL,
+                hasVerifiedInCallUi = true
+            )
+        )
+        assertFalse(
+            "Must NEVER start when MODE_NORMAL and no verified in-call screen UI",
+            WhatsAppCallAccessibilityService.shouldStartVoipCall(
+                hasActiveCallNotification = true,
+                audioMode = AudioManager.MODE_NORMAL,
+                hasVerifiedInCallUi = false
+            )
+        )
+        assertTrue(
+            "Must allow genuine call with active notification + MODE_IN_COMMUNICATION",
+            WhatsAppCallAccessibilityService.shouldStartVoipCall(
+                hasActiveCallNotification = true,
+                audioMode = AudioManager.MODE_IN_COMMUNICATION,
+                hasVerifiedInCallUi = false
+            )
+        )
+        assertTrue(
+            "Must allow genuine call with active notification + verified end_call + timer/chronometer UI",
+            WhatsAppCallAccessibilityService.shouldStartVoipCall(
+                hasActiveCallNotification = true,
+                audioMode = AudioManager.MODE_NORMAL,
+                hasVerifiedInCallUi = true
+            )
+        )
+
+        // 2. Strict UI label blacklist rejects all static WhatsApp UI elements
+        val blacklisted = listOf(
+            "Add status", "My status", "Updates", "Chats", "Calls",
+            "Communities", "Search", "Type a message", "Status", "Channels"
+        )
+        for (label in blacklisted) {
+            assertTrue("Expected '$label' to be blacklisted", WhatsAppCallAccessibilityService.isBlacklistedUiLabel(label))
+            assertTrue("Expected '$label' to be rejected as caller text", WhatsAppCallAccessibilityService.isRejectedCallerText(label))
+        }
+
+        // Even a hinted candidate with blacklisted text must be skipped in favor of a real contact
+        val ghostStatusCandidates = listOf(
+            WhatsAppCallAccessibilityService.Companion.CallerTextCandidate("Add status", 0, false, true, 0, 0),
+            WhatsAppCallAccessibilityService.Companion.CallerTextCandidate("My status", 1, false, true, 0, 1),
+            WhatsAppCallAccessibilityService.Companion.CallerTextCandidate("Updates", -1, false, true, 0, 2)
+        )
+        assertNull("Blacklisted status UI labels must never be chosen as caller", WhatsAppCallAccessibilityService.selectBestCallerCandidate(ghostStatusCandidates))
+
+        // 3. VoipCallEnqueueHelper discards ghost recording if caller is blacklisted
+        val ghostFile = File(voipDir, "WA_Add_status_1790000000000.m4a").apply {
+            writeBytes(ByteArray(4096) { 0x11 })
+        }
+        val enqueued = enqueueHelper.enqueueVoipRecording(
+            callerIdentifier = "Add status",
+            sourceApp = "com.whatsapp.w4b",
+            file = ghostFile,
+            startTimeMs = 1790000000000L,
+            durationSec = 6
+        )
+        assertFalse("Ghost 'Add status' recording must be rejected", enqueued)
+        assertFalse("Ghost temp audio file must be deleted", ghostFile.exists())
+    }
+
+    @Test
+    fun `native SIM outgoing call is never blocked by overlapping WhatsApp session and resolves remote CRM playback URL`() = runBlocking {
+        // Seed an overlapping WhatsApp VoIP call for the same number
+        val baseStart = 1791000000000L
+        val waFile = File(voipDir, "WA_sim_decouple_$baseStart.m4a").apply {
+            writeBytes(ByteArray(4096) { 0x22 })
+        }
+        assertTrue(
+            enqueueHelper.enqueueVoipRecording(
+                callerIdentifier = "+919812345678",
+                sourceApp = "com.whatsapp.w4b",
+                file = waFile,
+                startTimeMs = baseStart,
+                durationSec = 60,
+                callType = android.provider.CallLog.Calls.OUTGOING_TYPE
+            )
+        )
+
+        // Now process a real native SIM outgoing call during the same window
+        val autoConfig = com.leads365.apk.calls.AutoLeadCaptureConfig(context).apply {
+            setAutoLeadCreationEnabled(true, "tenant_wa_01")
+            setOutgoingAutoLeadCreationEnabled(true, "tenant_wa_01")
+            setMinDurationSeconds(5, "tenant_wa_01")
+        }
+        val normalizerIn = PhoneNumberNormalizer("IN")
+        val leadRepo = com.leads365.apk.data.repository.LeadRepositoryImpl(
+            leadDao = database.leadDao(),
+            leadApiService = object : com.leads365.apk.network.api.LeadApiService {
+                override suspend fun syncLeads(sinceTimestampEpochMs: Long?, limit: Int): com.leads365.apk.network.models.LeadSyncResponse =
+                    com.leads365.apk.network.models.LeadSyncResponse(success = true)
+            },
+            context = context,
+            normalizer = normalizerIn,
+            tokenProvider = tokenProvider
+        )
+        val simManager = com.leads365.apk.calls.CallProcessingManager(
+            leadRepository = leadRepo,
+            callRepository = callRepository,
+            pendingCallManager = com.leads365.apk.calls.PendingCallManager(context, normalizerIn),
+            normalizer = normalizerIn,
+            recordingDiscoveryCoordinator = null,
+            tokenProvider = tokenProvider,
+            autoLeadCaptureConfig = autoConfig
+        )
+
+        val simEvent = com.leads365.apk.core.CallEvent(
+            id = "900123",
+            rawNumber = "+91 98123 45678",
+            normalizedNumber = "+919812345678",
+            startTimeEpochMs = baseStart + 10_000L,
+            endTimeEpochMs = baseStart + 35_000L,
+            durationSeconds = 25L,
+            direction = com.leads365.apk.core.CallDirection.OUTGOING,
+            simId = "sim_slot_1",
+            callType = android.provider.CallLog.Calls.OUTGOING_TYPE
+        )
+        val simResult = simManager.processCallEvent(simEvent)
+        assertTrue(
+            "Native SIM outgoing call must NEVER be dropped as duplicate of WhatsApp session (got $simResult)",
+            simResult is com.leads365.apk.calls.CallProcessingResult.Recorded
+        )
+        val recordedSim = (simResult as com.leads365.apk.calls.CallProcessingResult.Recorded)
+        assertEquals("sim_call", recordedSim.call.recordingOrigin)
+        assertTrue("SIM outgoing call must auto-create provisional Outbound Call lead", recordedSim.lead.id.startsWith("lead_auto_"))
+
+        // Verify remote CRM recording URL fallback works when local VoIP file is deleted post-upload
+        val uploadedTask = UploadTaskEntity(
+            id = "task_remote_1",
+            callId = "wa_voip_tenant_wa_01_install_wa_01_$baseStart",
+            leadId = recordedSim.lead.id,
+            localFileUri = "file:///nonexistent/deleted_voip.m4a",
+            fileName = "WA_test.m4a",
+            fileSizeBytes = 444416L,
+            status = UploadTaskEntity.STATE_UPLOADED,
+            tenantId = "tenant_wa_01"
+        )
+        val uiModel = com.leads365.apk.ui.calls.CallRecordUiModel(
+            id = uploadedTask.callId!!,
+            call = database.callDao().getByClientCallId(uploadedTask.callId!!),
+            uploadTask = uploadedTask,
+            hasRecording = true,
+            recordingUri = uploadedTask.localFileUri,
+            remoteRecordingUrl = null
+        )
+        val resolvedRemote = com.leads365.apk.ui.calls.CallsViewModel.resolveRemoteRecordingUrl(
+            item = uiModel,
+            baseUrl = "https://leadmanagementsystem-ji6g.onrender.com/api"
+        )
+        assertEquals(
+            "https://leadmanagementsystem-ji6g.onrender.com/api/calls/wa_voip_tenant_wa_01_install_wa_01_$baseStart/recording",
+            resolvedRemote
         )
     }
 

@@ -105,3 +105,8 @@ data class PushTokenData(
     val fcmToken: String? = null,
     val updatedAt: Long = System.currentTimeMillis()
 )
+
+@Serializable
+data class LogoutRequest(
+    val deviceId: String? = null
+)

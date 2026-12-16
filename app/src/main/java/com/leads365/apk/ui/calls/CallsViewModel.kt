@@ -14,6 +14,7 @@ import com.leads365.apk.data.repository.CallRepository
 import com.leads365.apk.data.repository.UploadQueueRepository
 import com.leads365.apk.database.entity.CallEntity
 import com.leads365.apk.database.entity.UploadTaskEntity
+import com.leads365.apk.network.auth.TokenProvider
 import com.leads365.apk.recordings.MediaStoreRecordingSource
 import com.leads365.apk.recordings.SafRecordingSource
 import com.leads365.apk.work.RecordingUploadWorker
@@ -28,7 +29,13 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.io.File
+import java.net.URI
 import javax.inject.Inject
+import javax.inject.Named
 
 enum class CallFilterTab(val label: String) {
     ALL("All Calls"),
@@ -62,8 +69,28 @@ class CallsViewModel @Inject constructor(
     private val uploadQueueRepository: UploadQueueRepository,
     private val safRecordingSource: SafRecordingSource,
     private val mediaStoreRecordingSource: MediaStoreRecordingSource,
+    private val okHttpClient: OkHttpClient?,
+    private val tokenProvider: TokenProvider?,
+    @Named("baseUrl") private val baseUrl: String?,
     @ApplicationContext private val context: Context
 ) : ViewModel() {
+
+    constructor(
+        callRepository: CallRepository,
+        uploadQueueRepository: UploadQueueRepository,
+        safRecordingSource: SafRecordingSource,
+        mediaStoreRecordingSource: MediaStoreRecordingSource,
+        context: Context
+    ) : this(
+        callRepository = callRepository,
+        uploadQueueRepository = uploadQueueRepository,
+        safRecordingSource = safRecordingSource,
+        mediaStoreRecordingSource = mediaStoreRecordingSource,
+        okHttpClient = null,
+        tokenProvider = null,
+        baseUrl = null,
+        context = context
+    )
 
     private val _selectedFilter = MutableStateFlow(CallFilterTab.ALL)
     val selectedFilter: StateFlow<CallFilterTab> = _selectedFilter.asStateFlow()
@@ -251,19 +278,182 @@ class CallsViewModel @Inject constructor(
         }
     }
 
+    /**
+     * Plays a call recording, checking local file existence first and seamlessly falling back
+     * to streaming/downloading the remote CRM recordingUrl (with Authorization Bearer token)
+     * whenever the local cache/VoIP file was cleaned up after upload or is unavailable.
+     */
+    fun playCallRecording(item: CallRecordUiModel): Boolean {
+        val localCandidateUri = item.localFilePath?.takeIf { it.isNotBlank() }?.let { path ->
+            if (path.startsWith("file://") || path.startsWith("content://")) path else Uri.fromFile(File(path)).toString()
+        } ?: item.recordingUri
+
+        if (!localCandidateUri.isNullOrBlank() && isLocalAudioAccessible(localCandidateUri)) {
+            return playRecording(localCandidateUri)
+        }
+
+        val resolvedRemoteUrl = resolveRemoteRecordingUrl(item, baseUrl)
+        if (!resolvedRemoteUrl.isNullOrBlank()) {
+            streamRemoteRecordingWithAuth(
+                remoteUrl = resolvedRemoteUrl,
+                cacheKey = item.call?.clientCallId ?: item.id,
+                workspaceId = item.call?.workspaceId
+            )
+            return true
+        }
+
+        return playRecording(localCandidateUri)
+    }
+
+    internal fun isLocalAudioAccessible(uriString: String?): Boolean {
+        if (uriString.isNullOrBlank()) return false
+        return try {
+            val rawUri = Uri.parse(uriString)
+            when {
+                rawUri.scheme.equals("file", ignoreCase = true) || uriString.startsWith("/") -> {
+                    val file = resolveLocalFile(uriString, rawUri)
+                    file.exists() && file.isFile && file.length() > 0L
+                }
+                rawUri.scheme.equals("content", ignoreCase = true) -> {
+                    context.contentResolver.openAssetFileDescriptor(rawUri, "r")?.use { afd ->
+                        afd.length != 0L
+                    } ?: false
+                }
+                rawUri.scheme.equals("http", ignoreCase = true) || rawUri.scheme.equals("https", ignoreCase = true) -> true
+                else -> false
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun resolveLocalFile(uriString: String, rawUri: Uri): File {
+        val decodedPath = rawUri.path?.takeIf { it.isNotBlank() }
+            ?: rawUri.schemeSpecificPart?.removePrefix("//")
+            ?: uriString.removePrefix("file://")
+        val resolvedPath = decodedPath.replaceFirst(Regex("^/([A-Za-z]:)"), "$1")
+        return File(resolvedPath)
+    }
+
+    private fun streamRemoteRecordingWithAuth(
+        remoteUrl: String,
+        cacheKey: String,
+        workspaceId: String?
+    ) {
+        val client = okHttpClient
+        if (client == null) {
+            playRecording(remoteUrl)
+            return
+        }
+
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val safeKey = cacheKey.replace(Regex("[^A-Za-z0-9_\\-]"), "_").take(80)
+                val cacheDir = File(context.cacheDir, "playback_cache").apply { mkdirs() }
+                val existingCached = listOf("mp3", "m4a", "wav", "aac", "amr", "3gp")
+                    .map { ext -> File(cacheDir, "$safeKey.$ext") }
+                    .firstOrNull { it.exists() && it.length() > 0L }
+
+                if (existingCached != null) {
+                    withContext(Dispatchers.Main) {
+                        playRecording(Uri.fromFile(existingCached).toString())
+                    }
+                    return@launch
+                }
+
+                withContext(Dispatchers.Main) {
+                    android.widget.Toast.makeText(context, "Loading recording from CRM...", android.widget.Toast.LENGTH_SHORT).show()
+                }
+
+                val token = tokenProvider?.getAccessToken()?.trim()
+                val reqBuilder = Request.Builder()
+                    .url(remoteUrl)
+                    .get()
+                if (!token.isNullOrBlank()) {
+                    reqBuilder.addHeader("Authorization", "Bearer $token")
+                }
+                val ws = workspaceId?.trim()?.ifEmpty { null } ?: tokenProvider?.getActiveWorkspaceId()?.trim()?.ifEmpty { null }
+                if (!ws.isNullOrBlank()) {
+                    reqBuilder.addHeader("X-Workspace-Id", ws)
+                }
+
+                client.newCall(reqBuilder.build()).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        val code = response.code
+                        Log.w("CallsViewModel", "Remote recording download failed: HTTP $code ($remoteUrl)")
+                        withContext(Dispatchers.Main) {
+                            android.widget.Toast.makeText(
+                                context,
+                                "Unable to stream recording from CRM (HTTP $code).",
+                                android.widget.Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                        return@launch
+                    }
+
+                    val body = response.body ?: run {
+                        withContext(Dispatchers.Main) {
+                            android.widget.Toast.makeText(context, "Recording audio stream was empty.", android.widget.Toast.LENGTH_SHORT).show()
+                        }
+                        return@launch
+                    }
+
+                    val contentType = response.header("Content-Type").orEmpty().lowercase()
+                    val ext = when {
+                        contentType.contains("mpeg") || contentType.contains("mp3") -> "mp3"
+                        contentType.contains("wav") -> "wav"
+                        contentType.contains("amr") -> "amr"
+                        contentType.contains("3gp") -> "3gp"
+                        contentType.contains("aac") -> "aac"
+                        else -> "m4a"
+                    }
+                    val tempFile = File(cacheDir, "$safeKey.$ext.tmp")
+                    val targetFile = File(cacheDir, "$safeKey.$ext")
+
+                    body.byteStream().use { input ->
+                        tempFile.outputStream().use { output ->
+                            input.copyTo(output, bufferSize = 16 * 1024)
+                        }
+                    }
+
+                    if (!tempFile.exists() || tempFile.length() == 0L) {
+                        runCatching { tempFile.delete() }
+                        withContext(Dispatchers.Main) {
+                            android.widget.Toast.makeText(context, "Recording audio stream was empty.", android.widget.Toast.LENGTH_SHORT).show()
+                        }
+                        return@launch
+                    }
+
+                    if (targetFile.exists()) runCatching { targetFile.delete() }
+                    val finalFile = if (tempFile.renameTo(targetFile)) targetFile else tempFile
+                    enforcePlaybackCacheLimit(cacheDir)
+
+                    withContext(Dispatchers.Main) {
+                        playRecording(Uri.fromFile(finalFile).toString())
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e("CallsViewModel", "Failed streaming remote CRM recording ($remoteUrl): ${e.message}", e)
+                withContext(Dispatchers.Main) {
+                    android.widget.Toast.makeText(
+                        context,
+                        "Unable to load recording from CRM: ${e.message ?: "Network error"}",
+                        android.widget.Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+        }
+    }
+
     fun playRecording(uriString: String?): Boolean {
         if (uriString.isNullOrBlank()) return false
         return try {
             val rawUri = Uri.parse(uriString)
             val playUri = if (rawUri.scheme.equals("file", ignoreCase = true) || uriString.startsWith("/")) {
-                val decodedPath = rawUri.path?.takeIf { it.isNotBlank() }
-                    ?: rawUri.schemeSpecificPart?.removePrefix("//")
-                    ?: uriString.removePrefix("file://")
-                val resolvedPath = decodedPath.replaceFirst(Regex("^/([A-Za-z]:)"), "$1")
-                val file = java.io.File(resolvedPath)
+                val file = resolveLocalFile(uriString, rawUri)
                 if (!file.exists()) {
                     android.widget.Toast.makeText(context, "Audio file not found on device.", android.widget.Toast.LENGTH_SHORT).show()
-                    Log.w("CallsViewModel", "Playback aborted: local audio file does not exist ($resolvedPath)")
+                    Log.w("CallsViewModel", "Playback aborted: local audio file does not exist (${file.path})")
                     return false
                 }
                 FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
@@ -290,6 +480,74 @@ class CallsViewModel @Inject constructor(
     }
 
     companion object {
+        private const val MAX_PLAYBACK_CACHE_FILES = 25
+        private const val MAX_PLAYBACK_CACHE_BYTES = 50L * 1024L * 1024L
+
+        internal fun enforcePlaybackCacheLimit(
+            cacheDir: File,
+            maxFiles: Int = MAX_PLAYBACK_CACHE_FILES,
+            maxBytes: Long = MAX_PLAYBACK_CACHE_BYTES
+        ) {
+            try {
+                val files = cacheDir.listFiles()?.filter { it.isFile && !it.name.endsWith(".tmp") }
+                    ?.sortedBy { it.lastModified() }
+                    ?.toMutableList()
+                    ?: return
+                var totalBytes = files.sumOf { it.length() }
+                while (files.isNotEmpty() && (files.size > maxFiles || totalBytes > maxBytes)) {
+                    val oldest = files.removeAt(0)
+                    val len = oldest.length()
+                    if (runCatching { oldest.delete() }.getOrDefault(false)) {
+                        totalBytes = (totalBytes - len).coerceAtLeast(0L)
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+
+        internal fun resolveRemoteRecordingUrl(item: CallRecordUiModel, baseUrl: String?): String? {
+            val rawCandidate = item.remoteRecordingUrl?.trim()?.takeIf { it.isNotEmpty() }
+                ?: run {
+                    val isUploaded = item.uploadTask?.status == UploadTaskEntity.STATE_UPLOADED ||
+                        item.uploadTask?.status == UploadTaskEntity.STATUS_COMPLETED
+                    val callKey = item.call?.clientCallId?.takeIf { it.isNotBlank() }
+                        ?: item.call?.id?.takeIf { it.isNotBlank() }
+                    if (callKey != null && (isUploaded || (item.hasRecording && item.call?.syncStatus == "SYNCED"))) {
+                        "/api/calls/$callKey/recording"
+                    } else {
+                        null
+                    }
+                }
+                ?: return null
+
+            if (rawCandidate.startsWith("http://", ignoreCase = true) ||
+                rawCandidate.startsWith("https://", ignoreCase = true)
+            ) {
+                return rawCandidate
+            }
+
+            val cleanBase = baseUrl?.trim()?.trimEnd('/') ?: return null
+            if (cleanBase.isEmpty()) return null
+
+            return try {
+                val parsed = URI(cleanBase)
+                val origin = buildString {
+                    append(parsed.scheme)
+                    append("://")
+                    append(parsed.host)
+                    if (parsed.port != -1) {
+                        append(":")
+                        append(parsed.port)
+                    }
+                }
+                val path = if (rawCandidate.startsWith("/")) rawCandidate else "/$rawCandidate"
+                "$origin$path"
+            } catch (_: Exception) {
+                val rootBase = cleanBase.removeSuffix("/api")
+                val path = if (rawCandidate.startsWith("/")) rawCandidate else "/$rawCandidate"
+                "$rootBase$path"
+            }
+        }
+
         fun mapCallRecords(calls: List<CallEntity>, tasks: List<UploadTaskEntity>): List<CallRecordUiModel> {
             val taskMapByCallId = tasks.filter { !it.callId.isNullOrBlank() }
                 .associateBy { it.callId!! }

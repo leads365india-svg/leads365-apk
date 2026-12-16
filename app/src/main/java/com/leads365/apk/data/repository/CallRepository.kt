@@ -19,6 +19,7 @@ interface CallRepository {
     suspend fun updateOutcome(callId: String, outcome: String, notes: String?, nextFollowUpEpochMs: Long?, workspaceId: String?): AppResult<Unit> =
         AppResult.Success(Unit)
     suspend fun updateRecordingMatch(callId: String, hasRecording: Boolean, recordingUri: String?, recordingFileName: String?, recordingFileSizeBytes: Long?): AppResult<Unit>
+    suspend fun updateRemoteRecordingUrl(callId: String, remoteRecordingUrl: String?): AppResult<Unit> = AppResult.Success(Unit)
     suspend fun getPendingSyncCalls(): AppResult<List<CallEntity>>
     suspend fun reportCallToBackend(callId: String): AppResult<com.leads365.apk.network.models.CallReportResponse>
     suspend fun syncPendingCallsToBackend(): AppResult<Int> = AppResult.Success(0)

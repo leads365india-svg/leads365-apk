@@ -56,10 +56,15 @@ class LeadSyncWorker(
             }
 
             // 1. Safety-Net: Sync pending calls to backend (including recovering DEFERRED_IDENTITY calls)
+            var remainingPendingCalls = 0
             try {
                 val callRepo = entryPoint.callRepository()
                 val syncedCount = callRepo.syncPendingCallsToBackend()
                 Log.d(TAG, "Synced pending call(s) during background lead sync: $syncedCount")
+                remainingPendingCalls = (callRepo.getPendingSyncCalls() as? AppResult.Success)
+                    ?.data
+                    ?.count { it.syncStatus == "PENDING" }
+                    ?: 0
             } catch (e: Exception) {
                 Log.w(TAG, "Pending call sync failed (non-blocking): ${e.message}")
             }
@@ -76,13 +81,13 @@ class LeadSyncWorker(
                     for (call in recentCalls) {
                         try {
                             val processResult = processingManager.processCallEvent(call)
-                            val clientCallId = when (processResult) {
-                                is CallProcessingResult.Recorded -> processResult.call.clientCallId
-                                is CallProcessingResult.UnlinkedIncomingRecorded -> processResult.call.clientCallId
+                            val recordedCall = when (processResult) {
+                                is CallProcessingResult.Recorded -> processResult.call
+                                is CallProcessingResult.UnlinkedIncomingRecorded -> processResult.call
                                 else -> null
                             }
-                            if (!clientCallId.isNullOrBlank()) {
-                                callRepo.reportCallToBackend(clientCallId)
+                            if (recordedCall != null && recordedCall.syncStatus != "SYNCED") {
+                                remainingPendingCalls++
                             }
                         } catch (callErr: Exception) {
                             Log.w(TAG, "Failed to process recovered call ${call.id}: ${callErr.message}")
@@ -102,16 +107,22 @@ class LeadSyncWorker(
                 Log.w(TAG, "Failed to resume pending uploads in LeadSyncWorker: ${e.message}")
             }
 
-            entryPoint.leadRepository()
+            entryPoint.leadRepository() to remainingPendingCalls
         } catch (e: Exception) {
             Log.e(TAG, "Failed to resolve LeadRepository from EntryPoint", e)
             return@withContext Result.failure()
         }
 
-        when (val result = repository.syncLeads(forceFullSync)) {
+        val (leadRepo, pendingCallsStillQueued) = repository
+
+        when (val result = leadRepo.syncLeads(forceFullSync)) {
             is AppResult.Success -> {
                 val data = result.data
-                Log.i(TAG, "LeadSyncWorker completed successfully: updated=${data.insertedOrUpdatedCount}, deleted=${data.deletedCount}, isFull=${data.isFullSync}")
+                Log.i(TAG, "LeadSyncWorker completed successfully: updated=${data.insertedOrUpdatedCount}, deleted=${data.deletedCount}, isFull=${data.isFullSync}, remainingPendingCalls=$pendingCallsStillQueued")
+                if (pendingCallsStillQueued > 0 && runAttemptCount < 6) {
+                    Log.w(TAG, "$pendingCallsStillQueued pending call(s) still awaiting server acknowledgement; scheduling exponential backoff retry (attempt=$runAttemptCount)")
+                    return@withContext Result.retry()
+                }
                 Result.success(
                     workDataOf(
                         KEY_UPDATED_COUNT to data.insertedOrUpdatedCount,
@@ -155,6 +166,7 @@ class LeadSyncWorker(
         const val TAG = "LeadSyncWorker"
         const val PERIODIC_WORK_NAME = "periodic_lead_sync_work"
         const val ONE_TIME_WORK_NAME = "one_time_lead_sync_work"
+        const val PENDING_CALL_SYNC_WORK_NAME = "pending_call_sync_retry_work"
         const val KEY_FORCE_FULL_SYNC = "key_force_full_sync"
         const val KEY_UPDATED_COUNT = "key_updated_count"
         const val KEY_DELETED_COUNT = "key_deleted_count"

@@ -21,7 +21,7 @@ import com.leads365.apk.database.entity.FollowUpEntity
         UploadTaskEntity::class,
         FollowUpEntity::class
     ],
-    version = 9,
+    version = 11,
     exportSchema = false
 )
 abstract class Leads365Database : RoomDatabase() {
@@ -150,6 +150,26 @@ abstract class Leads365Database : RoomDatabase() {
         val MIGRATION_8_9 = object : Migration(8, 9) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE upload_tasks ADD COLUMN nextRetryAtEpochMs INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
+        /**
+         * Migration from version 9 to version 10 adding non-destructive tenantId partitioning to follow_ups
+         */
+        val MIGRATION_9_10 = object : Migration(9, 10) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE follow_ups ADD COLUMN tenantId TEXT NOT NULL DEFAULT ''")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_follow_ups_tenantId ON follow_ups(tenantId)")
+            }
+        }
+
+        /**
+         * Migration from version 10 to version 11 adding query performance indexes on calls(syncStatus) and upload_tasks(localFileUri)
+         */
+        val MIGRATION_10_11 = object : Migration(10, 11) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_calls_syncStatus ON calls(syncStatus)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_upload_tasks_localFileUri ON upload_tasks(localFileUri)")
             }
         }
     }

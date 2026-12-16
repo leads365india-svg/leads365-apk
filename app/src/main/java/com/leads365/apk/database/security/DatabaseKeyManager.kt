@@ -45,7 +45,10 @@ class DatabaseKeyManager @Inject constructor(
                 EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
             )
         } catch (e: Exception) {
-            android.util.Log.w(TAG, "Keystore initialization fallback for DB key: ${e.message}")
+            if (!com.leads365.apk.BuildConfig.DEBUG) {
+                throw IllegalStateException("Android Keystore unavailable for DB key in release build; refusing plaintext passphrase fallback.", e)
+            }
+            android.util.Log.w(TAG, "Keystore initialization fallback for DB key (DEBUG only): ${e.message}")
             context.getSharedPreferences(FALLBACK_DB_PREFS_NAME, Context.MODE_PRIVATE)
         }
     }
@@ -84,6 +87,12 @@ class DatabaseKeyManager @Inject constructor(
     @Synchronized
     fun clearPassphrase() {
         prefs.edit().remove(KEY_DB_PASSPHRASE).apply()
+        try {
+            context.getSharedPreferences(FALLBACK_DB_PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .remove(KEY_DB_PASSPHRASE)
+                .apply()
+        } catch (_: Exception) {}
     }
 
     companion object {

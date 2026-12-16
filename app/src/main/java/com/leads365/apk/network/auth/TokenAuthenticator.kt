@@ -5,6 +5,8 @@ import okhttp3.Authenticator
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.Route
+import retrofit2.HttpException
+import java.io.IOException
 
 class TokenAuthenticator(
     private val tokenProvider: TokenProvider,
@@ -45,8 +47,26 @@ class TokenAuthenticator(
 
             val newTokens = try {
                 tokenRefresher(refreshToken)
+            } catch (ioErr: IOException) {
+                // Transient network/timeout failure (e.g. Render cold start or offline):
+                // NEVER wipe stored tokens or force logout.
+                return null
+            } catch (httpErr: HttpException) {
+                val code = httpErr.code()
+                if (code == 401 || code == 403) {
+                    tokenProvider.clearTokens()
+                    onAuthFailed?.invoke()
+                }
+                // For 5xx / 408 / 429 transient errors, preserve tokens and abort retry safely
+                return null
             } catch (e: Exception) {
-                null
+                // Unexpected non-auth error (e.g. wrapped SocketTimeoutException): check cause before clearing tokens
+                if (e.cause is IOException) {
+                    return null
+                }
+                tokenProvider.clearTokens()
+                onAuthFailed?.invoke()
+                return null
             }
 
             return if (newTokens != null && newTokens.accessToken.isNotBlank()) {
@@ -64,7 +84,7 @@ class TokenAuthenticator(
                 }
                 retryBuilder.build()
             } else {
-                // Refresh failed or revoked by server
+                // Explicit rejection/null response from refresh endpoint
                 tokenProvider.clearTokens()
                 onAuthFailed?.invoke()
                 null

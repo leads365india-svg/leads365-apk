@@ -3,6 +3,7 @@ package com.leads365.apk.calls
 import android.Manifest
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
+import android.app.Notification
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -48,6 +49,7 @@ class WhatsAppCallAccessibilityService : AccessibilityService() {
     private var currentSourceApp        = ""
     private var detectedCallType: Int   = CallLog.Calls.OUTGOING_TYPE
     private var lastDirectionCueAtMs    = 0L
+    private var sawCommunicationModeInCall = false
     private var heartbeatNoCallUiChecks = 0
     private var lastTimerNoControlsDiagMs = 0L
     private var lastStoppedCaller       = ""
@@ -72,6 +74,20 @@ class WhatsAppCallAccessibilityService : AccessibilityService() {
         try {
             Log.i(TAG, "WhatsApp Accessibility Service connected")
             resetCallState()
+            WhatsAppCallNotificationListener.onCallNotificationRemovedListener = { removedPkg ->
+                stopHandler.post {
+                    if (isCallActive && (activePackage == null || activePackage == removedPkg)) {
+                        val mode = currentAudioMode()
+                        if (mode != AudioManager.MODE_IN_COMMUNICATION) {
+                            Log.i(TAG, "Ongoing WhatsApp call notification removed and mode=$mode — stopping recording immediately")
+                            sendStopIntent(durationSec = elapsedCallSeconds())
+                        } else {
+                            Log.i(TAG, "Ongoing WhatsApp call notification removed — scheduling 3s watchdog stop")
+                            schedulePendingStop()
+                        }
+                    }
+                }
+            }
             WhatsAppAccessibilityHelper.appendDiagEvent(this, "Service connected & ready")
             // Runtime config is loaded from whatsapp_accessibility_config.xml,
             // but set feedback type here defensively.
@@ -89,6 +105,28 @@ class WhatsAppCallAccessibilityService : AccessibilityService() {
             val pkg = event.packageName?.toString() ?: return
             if (pkg !in TARGET_PACKAGES) return
 
+            // Capture ongoing WhatsApp call notifications delivered via TYPE_NOTIFICATION_STATE_CHANGED
+            if (event.eventType == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED) {
+                val parcelable = event.parcelableData
+                if (parcelable is Notification) {
+                    if (WhatsAppCallNotificationListener.recordAccessibilityCallNotification(pkg, parcelable)) {
+                        val notifCaller = WhatsAppCallNotificationListener.getActiveCallCaller(pkg)
+                        val notifDir = WhatsAppCallNotificationListener.getActiveCallDirection(pkg)
+                        if (!isCallActive && notifDir == CallLog.Calls.INCOMING_TYPE) {
+                            detectedCallType = CallLog.Calls.INCOMING_TYPE
+                            lastDirectionCueAtMs = System.currentTimeMillis()
+                        }
+                        if (isCallActive && !notifCaller.isNullOrBlank() &&
+                            (currentCaller.isBlank() || currentCaller.equals("WhatsApp Contact", ignoreCase = true))
+                        ) {
+                            currentCaller = notifCaller
+                        }
+                        Log.i(TAG, "Verified ongoing WhatsApp call notification via A11y event (pkg=$pkg, caller='${notifCaller ?: "-"}', dir=$notifDir)")
+                    }
+                }
+                return
+            }
+
             // Reset stale state immediately if VoipRecordingService already auto-stopped via watchdog
             if (isCallActive) {
                 if (VoipRecordingService.isRunning) {
@@ -98,6 +136,16 @@ class WhatsAppCallAccessibilityService : AccessibilityService() {
                     recordStopCooldown(currentCaller, currentSourceApp)
                     resetCallState()
                 }
+            }
+
+            // Never interfere with an active native SIM cellular call
+            val audioModeNow = currentAudioMode()
+            if (audioModeNow == AudioManager.MODE_IN_CALL) {
+                if (isCallActive) {
+                    Log.i(TAG, "Native SIM call detected (MODE_IN_CALL) — immediately finalizing active WhatsApp session")
+                    sendStopIntent(durationSec = elapsedCallSeconds())
+                }
+                return
             }
 
             val activeRoot = try { rootInActiveWindow } catch (_: Throwable) { null }
@@ -161,6 +209,7 @@ class WhatsAppCallAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         super.onDestroy()
+        WhatsAppCallNotificationListener.onCallNotificationRemovedListener = null
         WhatsAppAccessibilityHelper.appendDiagEvent(this, "Service destroyed")
         cancelPendingStop()
         stopHeartbeat()
@@ -170,21 +219,65 @@ class WhatsAppCallAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun currentAudioMode(): Int = try {
+        audioManager?.mode ?: AudioManager.MODE_NORMAL
+    } catch (_: Exception) {
+        AudioManager.MODE_NORMAL
+    }
+
     // ── Core detection logic ────────────────────────────────────────────────
 
     private fun processWindowState(root: AccessibilityNodeInfo, pkg: String) {
         if (!isCallActive) {
             updateDetectedCallDirection(root)
         }
-        val hasCallTimer      = findCallTimerText(root) != null
-        val hasEndCallBtn     = findEndCallButton(root) != null
-        val hasInCallControls = hasEndCallBtn || hasVoipControlMarker(root)
-        val callerText        = extractCallerIdentifier(root)
+        val audioMode           = currentAudioMode()
+        val listenerConnected   = WhatsAppCallNotificationListener.isListenerConnected
+        val hasChronometer      = hasActiveChronometerInTree(root)
+        val hasCallTimer        = hasChronometer || findCallTimerText(root) != null
+        val hasEndCallBtn       = findEndCallButton(root) != null
+        val hasVerifiedCallUi   = hasEndCallBtn && hasCallTimer
+        val hasInCallControls   = hasEndCallBtn || hasVoipControlMarker(root)
+        val hasCallNotification = WhatsAppCallNotificationListener.hasActiveCallNotification(
+            pkg = pkg,
+            activeCallVerified = isCallActive && (audioMode == AudioManager.MODE_IN_COMMUNICATION || hasVerifiedCallUi || hasInCallControls)
+        )
+        val rawCallerText       = extractCallerIdentifier(root)
+        val notifCaller         = WhatsAppCallNotificationListener.getActiveCallCaller(pkg)
+        val callerText          = notifCaller?.takeUnless { isBlacklistedUiLabel(it) }
+            ?: rawCallerText?.takeUnless { isBlacklistedUiLabel(it) }
+
+        if (!isCallActive) {
+            val notifDirection = WhatsAppCallNotificationListener.getActiveCallDirection(pkg)
+            if (notifDirection == CallLog.Calls.INCOMING_TYPE) {
+                detectedCallType = CallLog.Calls.INCOMING_TYPE
+                lastDirectionCueAtMs = System.currentTimeMillis()
+            }
+        }
+
+        if (isCallActive) {
+            if (audioMode == AudioManager.MODE_IN_COMMUNICATION) {
+                sawCommunicationModeInCall = true
+            }
+            VoipRecordingService.hasVerifiedInCallUiForActiveCall = hasVerifiedCallUi || hasInCallControls
+        }
+
+        val canStartRealVoipCall = shouldStartVoipCall(
+            hasActiveCallNotification = hasCallNotification,
+            audioMode = audioMode,
+            hasVerifiedInCallUi = hasVerifiedCallUi,
+            isNotificationListenerConnected = listenerConnected
+        )
 
         when {
-            // ── Call just started (timer + end-call or active in-call controls visible — never trigger on 24h chat timestamps) ──
-            !isCallActive && hasCallTimer && hasInCallControls -> {
+            // ── Strict 2-Factor Start: active ongoing WhatsApp call notification AND (MODE_IN_COMMUNICATION OR verified end-call + timer/chronometer) ──
+            //    When Notification Access is not granted, also allows verified in-call UI (end-call + active timer) AND MODE_IN_COMMUNICATION.
+            !isCallActive && canStartRealVoipCall -> {
                 val candidateCaller = callerText ?: "WhatsApp Contact"
+                if (isBlacklistedUiLabel(candidateCaller)) {
+                    Log.d(TAG, "Blocked ghost VoIP start: blacklisted UI label '$candidateCaller'")
+                    return
+                }
                 val nowMs = System.currentTimeMillis()
                 if (VoipRecordingService.isRunning || VoipRecordingService.isEnqueuing) {
                     Log.d(TAG, "Ignoring VoIP start while VoipRecordingService is still running/enqueuing")
@@ -207,13 +300,18 @@ class WhatsAppCallAccessibilityService : AccessibilityService() {
                 }
                 isCallActive            = true
                 serviceConfirmedRunning = false
+                sawCommunicationModeInCall = audioMode == AudioManager.MODE_IN_COMMUNICATION
+                VoipRecordingService.hasVerifiedInCallUiForActiveCall = hasVerifiedCallUi || hasInCallControls
                 heartbeatNoCallUiChecks = 0
                 activePackage           = pkg
                 callStartTimeMs         = nowMs
                 currentSourceApp        = pkg
                 currentCaller           = candidateCaller
                 cancelPendingStop()
-                Log.i(TAG, "VoIP call detected: caller='$currentCaller' pkg=$pkg callType=$detectedCallType")
+                Log.i(
+                    TAG,
+                    "Verified VoIP call started: caller='$currentCaller' pkg=$pkg callType=$detectedCallType mode=$audioMode notif=$hasCallNotification ui=$hasVerifiedCallUi listener=$listenerConnected"
+                )
                 WhatsAppAccessibilityHelper.appendDiagEvent(
                     this,
                     "Call started: caller=$currentCaller, type=$detectedCallType, pkg=$pkg"
@@ -223,37 +321,50 @@ class WhatsAppCallAccessibilityService : AccessibilityService() {
                     startHeartbeat()
                 } else {
                     isCallActive = false
+                    sawCommunicationModeInCall = false
+                    VoipRecordingService.hasVerifiedInCallUiForActiveCall = false
                     activePackage = null
                     detectedCallType = CallLog.Calls.OUTGOING_TYPE
                     lastDirectionCueAtMs = 0L
                 }
             }
 
-            // ── Call is active; stay active while end-call button or in-call controls are visible ──
-            isCallActive && hasInCallControls -> {
-                cancelPendingStop()
-                heartbeatNoCallUiChecks = 0
-                activePackage = pkg
-                if (!callerText.isNullOrBlank()) currentCaller = callerText
+            // ── Call is active; stay active while verified controls, active notification, or MODE_IN_COMMUNICATION persist ──
+            isCallActive && (hasInCallControls || (audioMode == AudioManager.MODE_IN_COMMUNICATION && hasCallNotification)) -> {
+                if (audioMode == AudioManager.MODE_NORMAL && !hasCallNotification && !hasVerifiedCallUi) {
+                    schedulePendingStop()
+                } else {
+                    cancelPendingStop()
+                    heartbeatNoCallUiChecks = 0
+                    activePackage = pkg
+                    if (!listenerConnected) {
+                        WhatsAppCallNotificationListener.refreshAccessibilityCallNotificationIfActive(pkg)
+                    }
+                    // Prevent mid-call chat switching from overwriting currentCaller:
+                    // only refine when currentCaller is blank/"WhatsApp Contact", preferring verified notification title
+                    // or verified in-call UI caller text (never arbitrary chat window titles).
+                    currentCaller = resolveMidCallCallerUpdate(
+                        currentCaller = currentCaller,
+                        notifCaller = notifCaller,
+                        rawUiCaller = rawCallerText,
+                        hasVerifiedCallUi = hasVerifiedCallUi
+                    )
+                }
             }
 
-            // ── Call may have ended (both end-call button and in-call controls gone while call was active) ──
+            // ── Call may have ended (controls/audio/notification gone while call was active) ──
             isCallActive && !hasInCallControls -> {
                 schedulePendingStop()
             }
 
-            // ── Diagnostic log when timer-like text is visible without recognized call controls ──
-            !isCallActive && hasCallTimer && !hasInCallControls -> {
-                Log.d(
-                    TAG,
-                    "Timer seen without controls (pkg=$pkg); clickable nodes: ${summarizeClickableNodes(root)}"
-                )
+            // ── Diagnostic log when timer-like text is visible without verified call notification/controls ──
+            !isCallActive && hasCallTimer && !canStartRealVoipCall -> {
                 val now = System.currentTimeMillis()
                 if (now - lastTimerNoControlsDiagMs >= TIMER_NO_CONTROLS_DIAG_COOLDOWN_MS) {
                     lastTimerNoControlsDiagMs = now
-                    WhatsAppAccessibilityHelper.appendDiagEvent(
-                        this,
-                        "Timer seen, controls=false (pkg=$pkg)"
+                    Log.d(
+                        TAG,
+                        "Ignoring non-call screen in $pkg (notif=$hasCallNotification, mode=$audioMode, endBtn=$hasEndCallBtn)"
                     )
                 }
             }
@@ -294,6 +405,7 @@ class WhatsAppCallAccessibilityService : AccessibilityService() {
         val stopSourceApp = currentSourceApp
         val stopStartTimeMs = callStartTimeMs
         recordStopCooldown(stopCaller, stopSourceApp)
+        WhatsAppCallNotificationListener.clearAccessibilityCallNotification(stopSourceApp.ifBlank { null })
         resetCallState()
         if (!wasRecording) return
 
@@ -335,6 +447,8 @@ class WhatsAppCallAccessibilityService : AccessibilityService() {
         isCallActive = false
         isRecordingStarted = false
         serviceConfirmedRunning = false
+        sawCommunicationModeInCall = false
+        VoipRecordingService.hasVerifiedInCallUiForActiveCall = false
         heartbeatNoCallUiChecks = 0
         activePackage = null
         detectedCallType = CallLog.Calls.OUTGOING_TYPE
@@ -389,37 +503,53 @@ class WhatsAppCallAccessibilityService : AccessibilityService() {
                         return
                     }
 
-                    val isScreenOn = try {
-                        powerManager?.isInteractive ?: true
-                    } catch (_: Exception) {
-                        true
+                    val mode = currentAudioMode()
+                    // Native SIM cellular call took over — never hold WhatsApp recording during SIM call
+                    if (mode == AudioManager.MODE_IN_CALL) {
+                        Log.i(TAG, "Heartbeat: native SIM call (MODE_IN_CALL) active — stopping WhatsApp recording immediately")
+                        sendStopIntent(durationSec = elapsedCallSeconds())
+                        return
                     }
 
-                    if (!isScreenOn) {
-                        // Screen is OFF (likely held to ear): never stop based on missing UI nodes
-                        heartbeatNoCallUiChecks = 0
-                    } else {
-                        val mode = try {
-                            audioManager?.mode ?: AudioManager.MODE_NORMAL
-                        } catch (_: Exception) {
-                            AudioManager.MODE_NORMAL
-                        }
-                        val isInComm = mode == AudioManager.MODE_IN_COMMUNICATION || mode == AudioManager.MODE_IN_CALL
-                        val hasCallUi = hasActiveWhatsAppCallUi()
+                    val isInComm = mode == AudioManager.MODE_IN_COMMUNICATION
+                    if (isInComm) {
+                        sawCommunicationModeInCall = true
+                    }
+                    val activePkg = activePackage
+                    val listenerAuthoritative = WhatsAppCallNotificationListener.isListenerConnected
+                    val screenInteractive = runCatching { powerManager?.isInteractive ?: true }.getOrDefault(true)
+                    val hasActiveUi = screenInteractive && hasActiveWhatsAppCallUi()
+                    VoipRecordingService.hasVerifiedInCallUiForActiveCall = hasActiveUi
 
-                        if (!isInComm && !hasCallUi) {
-                            heartbeatNoCallUiChecks++
-                            if (heartbeatNoCallUiChecks >= HEARTBEAT_REQUIRED_NO_UI_CHECKS) {
-                                Log.i(
-                                    TAG,
-                                    "Heartbeat: screen ON, audio mode=$mode, and no WhatsApp call UI for $heartbeatNoCallUiChecks checks — stopping recording"
-                                )
-                                sendStopIntent(durationSec = elapsedCallSeconds())
-                                return
-                            }
-                        } else {
-                            heartbeatNoCallUiChecks = 0
+                    if (!listenerAuthoritative && (isInComm || hasActiveUi)) {
+                        WhatsAppCallNotificationListener.refreshAccessibilityCallNotificationIfActive(activePkg)
+                    }
+
+                    val hasActiveNotif = WhatsAppCallNotificationListener.hasActiveCallNotification(
+                        pkg = activePkg,
+                        activeCallVerified = isInComm || hasActiveUi
+                    )
+
+                    val shouldCountStop = shouldHeartbeatCountTowardStop(
+                        audioMode = mode,
+                        sawCommunicationMode = sawCommunicationModeInCall,
+                        isListenerAuthoritative = listenerAuthoritative,
+                        hasActiveNotification = hasActiveNotif,
+                        hasVerifiedInCallUi = hasActiveUi
+                    )
+
+                    if (shouldCountStop) {
+                        heartbeatNoCallUiChecks++
+                        if (heartbeatNoCallUiChecks >= HEARTBEAT_REQUIRED_NO_UI_CHECKS) {
+                            Log.i(
+                                TAG,
+                                "Heartbeat watchdog: stopping WhatsApp recording after ${heartbeatNoCallUiChecks * HEARTBEAT_INTERVAL_MS}ms (mode=$mode, sawComm=$sawCommunicationModeInCall, notif=$hasActiveNotif, ui=$hasActiveUi)"
+                            )
+                            sendStopIntent(durationSec = elapsedCallSeconds())
+                            return
                         }
+                    } else {
+                        heartbeatNoCallUiChecks = 0
                     }
 
                     if (isCallActive) {
@@ -599,14 +729,91 @@ class WhatsAppCallAccessibilityService : AccessibilityService() {
         /** Wait 3 seconds after end-call button disappears before treating the call as ended. */
         private const val STOP_DEBOUNCE_MS = 3_000L
 
-        /** Poll interval while active call is tracked so screen-lock / app-exit stops capture promptly. */
-        private const val HEARTBEAT_INTERVAL_MS = 2_000L
+        /** Poll interval while active call is tracked so call-end watchdog fires promptly (>3s). */
+        private const val HEARTBEAT_INTERVAL_MS = 1_500L
 
         /** Grace period for VoipRecordingService.onStartCommand() to flip isRunning = true. */
         private const val SERVICE_STARTUP_GRACE_MS = 2_500L
 
-        /** Consecutive 2s checks with screen ON, non-comm audio, and no call UI before stopping (6s). */
-        private const val HEARTBEAT_REQUIRED_NO_UI_CHECKS = 3
+        /** Consecutive 1.5s checks with MODE_NORMAL or missing ongoing call notification before stopping (>3s). */
+        private const val HEARTBEAT_REQUIRED_NO_UI_CHECKS = 2
+
+        /**
+         * Strict 2-factor VoIP call start gate:
+         * Never starts solely from Accessibility window/content text.
+         * Requires:
+         *  - Never during native SIM call (MODE_IN_CALL).
+         *  - Primary 2-factor gate: Active ongoing WhatsApp call notification AND (MODE_IN_COMMUNICATION OR verified end-call + timer/Chronometer).
+         *  - Fallback 2-factor gate when Notification Access is not granted: verified in-call UI (end-call + active timer/Chronometer) AND MODE_IN_COMMUNICATION.
+         */
+        internal fun shouldStartVoipCall(
+            hasActiveCallNotification: Boolean,
+            audioMode: Int,
+            hasVerifiedInCallUi: Boolean,
+            isNotificationListenerConnected: Boolean = true
+        ): Boolean {
+            if (audioMode == AudioManager.MODE_IN_CALL) return false
+            if (hasActiveCallNotification) {
+                return audioMode == AudioManager.MODE_IN_COMMUNICATION || hasVerifiedInCallUi
+            }
+            if (!isNotificationListenerConnected) {
+                return hasVerifiedInCallUi && audioMode == AudioManager.MODE_IN_COMMUNICATION
+            }
+            return false
+        }
+
+        /**
+         * Determines whether a heartbeat sample should count toward stopping an active VoIP recording.
+         * Protects OEM devices that keep AudioManager in MODE_NORMAL throughout a real WhatsApp call
+         * while either an authoritative call notification or verified in-call UI remains active.
+         */
+        internal fun shouldHeartbeatCountTowardStop(
+            audioMode: Int,
+            sawCommunicationMode: Boolean,
+            isListenerAuthoritative: Boolean,
+            hasActiveNotification: Boolean,
+            hasVerifiedInCallUi: Boolean
+        ): Boolean {
+            if (audioMode == AudioManager.MODE_IN_CALL) return true
+            if (isListenerAuthoritative && !hasActiveNotification) return true
+            if (audioMode == AudioManager.MODE_IN_COMMUNICATION) return false
+            // MODE_NORMAL:
+            if (sawCommunicationMode) return true
+            // OEM never entered MODE_IN_COMMUNICATION: keep alive while authoritative notification OR verified in-call UI exists
+            return !((isListenerAuthoritative && hasActiveNotification) || hasVerifiedInCallUi)
+        }
+
+        /**
+         * Prevents mid-call chat switching from overwriting an already resolved caller name.
+         * Only refines when [currentCaller] is blank or placeholder "WhatsApp Contact".
+         */
+        internal fun resolveMidCallCallerUpdate(
+            currentCaller: String,
+            notifCaller: String?,
+            rawUiCaller: String?,
+            hasVerifiedCallUi: Boolean
+        ): String {
+            val isPlaceholder = currentCaller.isBlank() || currentCaller.equals("WhatsApp Contact", ignoreCase = true)
+            if (!isPlaceholder) return currentCaller
+
+            val safeNotif = notifCaller?.trim()?.takeIf { it.isNotEmpty() && !isBlacklistedUiLabel(it) }
+            if (safeNotif != null) return safeNotif
+
+            if (hasVerifiedCallUi) {
+                val safeUi = rawUiCaller?.trim()?.takeIf { it.isNotEmpty() && !isBlacklistedUiLabel(it) }
+                if (safeUi != null) return safeUi
+            }
+            return currentCaller
+        }
+
+        internal fun hasActiveChronometerInTree(root: AccessibilityNodeInfo): Boolean =
+            bfsFind(root) { node ->
+                val cls = node.className?.toString()?.lowercase() ?: ""
+                val id = node.viewIdResourceName?.lowercase() ?: ""
+                val text = node.text?.toString()?.trim() ?: ""
+                (cls.contains("chronometer") || id.contains("chronometer") || id.contains("call_duration") || id.contains("call_timer")) &&
+                    TIMER_REGEX.matches(text)
+            } != null
 
         /** Cooldown for persisting "Timer seen, controls=false" diagnostic events. */
         private const val TIMER_NO_CONTROLS_DIAG_COOLDOWN_MS = 5_000L
@@ -664,9 +871,9 @@ class WhatsAppCallAccessibilityService : AccessibilityService() {
             "end call", "hang up", "leave call", "disconnect"
         )
 
-        /** Active VoIP call-control markers (outside chat screens). */
+        /** Strict active VoIP call-control markers (excludes generic Status/Chat mute or speaker icons). */
         private val IN_CALL_CONTROL_TOKENS = listOf(
-            "speaker", "bluetooth", "audio_route", "call_controls", "voip_call"
+            "audio_route", "call_controls", "voip_call", "speaker_button", "speaker_toggle", "bluetooth_button"
         )
 
         /** Case-insensitive unambiguous incoming call banner/prompt substrings across WhatsApp & W4B builds. */
@@ -848,6 +1055,48 @@ class WhatsAppCallAccessibilityService : AccessibilityService() {
             """(?:^|[^a-zA-Z])(?:mb|kb)(?:ps|[^a-zA-Z]|$)""",
             RegexOption.IGNORE_CASE
         )
+        /** Static WhatsApp / WhatsApp Business UI labels that must NEVER be parsed as a caller name. */
+        internal val BLACKLISTED_UI_LABELS = setOf(
+            "add status",
+            "my status",
+            "updates",
+            "chats",
+            "calls",
+            "communities",
+            "search",
+            "type a message",
+            "status",
+            "channels",
+            "ask meta ai or search",
+            "meta ai",
+            "business tools",
+            "tools",
+            "settings",
+            "catalog",
+            "advertise",
+            "broadcast lists",
+            "new group",
+            "linked devices",
+            "starred messages",
+            "tap to add status update",
+            "recent updates",
+            "viewed updates",
+            "muted updates",
+            "create call link",
+            "favorites",
+            "all",
+            "unread",
+            "groups",
+            "archive",
+            "archived",
+            "message",
+            "camera",
+            "new chat",
+            "new call",
+            "whatsapp",
+            "whatsapp business"
+        )
+
         private val REJECTED_CALLER_SUBSTRINGS = listOf(
             "%",
             "performance",
@@ -858,6 +1107,12 @@ class WhatsAppCallAccessibilityService : AccessibilityService() {
             "charging",
             "@"
         )
+
+        internal fun isBlacklistedUiLabel(raw: CharSequence?): Boolean {
+            val normalized = raw?.toString()?.trim()?.lowercase()?.replace(Regex("\\s+"), " ") ?: return false
+            if (normalized.isEmpty()) return false
+            return normalized in BLACKLISTED_UI_LABELS
+        }
 
         internal data class CallerTextCandidate(
             val text: String,
@@ -908,6 +1163,7 @@ class WhatsAppCallAccessibilityService : AccessibilityService() {
             if (trimmed.isEmpty()) return true
             if (isValidPhoneCandidate(trimmed)) return false
             return trimmed.length > 45 ||
+                isBlacklistedUiLabel(trimmed) ||
                 isStatusOrTimerText(trimmed) ||
                 hasRejectedUiKeyword(trimmed)
         }
@@ -918,6 +1174,7 @@ class WhatsAppCallAccessibilityService : AccessibilityService() {
             val hintedCandidate = candidates
                 .filter { candidate ->
                     candidate.hintRank >= 0 &&
+                        !isBlacklistedUiLabel(candidate.text) &&
                         (candidate.isPhone ||
                             (!isStatusOrTimerText(candidate.text) &&
                                 (candidate.hintRank < 3 || !isRejectedCallerText(candidate.text))))

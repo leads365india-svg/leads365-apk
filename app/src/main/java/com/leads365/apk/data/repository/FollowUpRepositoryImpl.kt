@@ -12,6 +12,7 @@ import com.leads365.apk.database.dao.FollowUpDao
 import com.leads365.apk.database.dao.LeadDao
 import com.leads365.apk.database.entity.FollowUpEntity
 import com.leads365.apk.network.api.FollowUpApiService
+import com.leads365.apk.network.auth.TokenProvider
 import com.leads365.apk.network.models.CompleteFollowUpRequest
 import com.leads365.apk.network.models.CreateFollowUpRequest
 import com.leads365.apk.network.models.UpdateFollowUpRequest
@@ -31,30 +32,55 @@ import javax.inject.Inject
 import javax.inject.Singleton
 
 @Singleton
-class FollowUpRepositoryImpl @Inject constructor(
+class FollowUpRepositoryImpl(
     @ApplicationContext private val context: Context,
     private val followUpDao: FollowUpDao,
     private val followUpApiService: FollowUpApiService,
     private val leadDao: LeadDao,
-    private val workManager: WorkManager
+    private val workManager: WorkManager,
+    private val tokenProvider: TokenProvider? = null,
+    @Suppress("UNUSED_PARAMETER") dummy: Unit = Unit
 ) : FollowUpRepository {
+
+    @Inject
+    constructor(
+        @ApplicationContext context: Context,
+        followUpDao: FollowUpDao,
+        followUpApiService: FollowUpApiService,
+        leadDao: LeadDao,
+        workManager: WorkManager,
+        tokenProvider: TokenProvider
+    ) : this(context, followUpDao, followUpApiService, leadDao, workManager, tokenProvider, Unit)
+
+    private fun currentTenantId(): String =
+        tokenProvider?.getAgencyAccountId()?.trim().orEmpty()
 
     private val isoFormat = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {
         timeZone = TimeZone.getTimeZone("UTC")
     }
 
     override fun getAllFollowUpsFlow(): Flow<List<FollowUpEntity>> {
-        return followUpDao.getAllFollowUpsFlow()
+        val tenantId = currentTenantId()
+        return if (tenantId.isNotEmpty()) {
+            followUpDao.getAllFollowUpsForTenantFlow(tenantId)
+        } else {
+            followUpDao.getAllFollowUpsFlow()
+        }
     }
 
     override fun getPendingFollowUpsFlow(): Flow<List<FollowUpEntity>> {
-        return followUpDao.getFollowUpsByStatusFlow(FollowUpEntity.STATUS_PENDING)
+        val tenantId = currentTenantId()
+        return if (tenantId.isNotEmpty()) {
+            followUpDao.getFollowUpsByStatusForTenantFlow(tenantId, FollowUpEntity.STATUS_PENDING)
+        } else {
+            followUpDao.getFollowUpsByStatusFlow(FollowUpEntity.STATUS_PENDING)
+        }
     }
 
     override suspend fun getTodayFollowUps(): List<FollowUpEntity> {
         val now = System.currentTimeMillis()
         val (_, endOfToday) = getDayBounds()
-        val allPending = followUpDao.getFollowUpsByStatusFlow(FollowUpEntity.STATUS_PENDING).first()
+        val allPending = getPendingFollowUpsFlow().first()
 
         return allPending.filter {
             it.scheduledAtEpochMs in now..endOfToday
@@ -63,7 +89,7 @@ class FollowUpRepositoryImpl @Inject constructor(
 
     override suspend fun getUpcomingFollowUps(): List<FollowUpEntity> {
         val (_, endOfToday) = getDayBounds()
-        val allPending = followUpDao.getFollowUpsByStatusFlow(FollowUpEntity.STATUS_PENDING).first()
+        val allPending = getPendingFollowUpsFlow().first()
 
         return allPending.filter {
             it.scheduledAtEpochMs > endOfToday
@@ -72,7 +98,7 @@ class FollowUpRepositoryImpl @Inject constructor(
 
     override suspend fun getOverdueFollowUps(): List<FollowUpEntity> {
         val now = System.currentTimeMillis()
-        val allPending = followUpDao.getFollowUpsByStatusFlow(FollowUpEntity.STATUS_PENDING).first()
+        val allPending = getPendingFollowUpsFlow().first()
 
         return allPending.filter {
             it.scheduledAtEpochMs < now
@@ -139,7 +165,8 @@ class FollowUpRepositoryImpl @Inject constructor(
             sourceCallId = sourceCallId,
             syncStatus = FollowUpEntity.SYNC_STATUS_PENDING_CREATE,
             updatedAtEpochMs = System.currentTimeMillis(),
-            workspaceId = workspaceId
+            workspaceId = workspaceId,
+            tenantId = currentTenantId()
         )
 
         // 1. Local-first durable persistence
@@ -282,7 +309,8 @@ class FollowUpRepositoryImpl @Inject constructor(
                         assignedTo = dto.assignedTo,
                         sourceCallId = dto.sourceCallId,
                         syncStatus = FollowUpEntity.SYNC_STATUS_SYNCED,
-                        updatedAtEpochMs = System.currentTimeMillis()
+                        updatedAtEpochMs = System.currentTimeMillis(),
+                        tenantId = currentTenantId()
                     )
                 }
 
