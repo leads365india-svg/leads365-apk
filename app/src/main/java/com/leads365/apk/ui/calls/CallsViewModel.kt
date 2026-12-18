@@ -3,6 +3,8 @@ package com.leads365.apk.ui.calls
 import android.content.ClipData
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.provider.CallLog
 import android.util.Log
@@ -279,20 +281,37 @@ class CallsViewModel @Inject constructor(
     }
 
     /**
-     * Plays a call recording, checking local file existence first and seamlessly falling back
-     * to streaming/downloading the remote CRM recordingUrl (with Authorization Bearer token)
-     * whenever the local cache/VoIP file was cleaned up after upload or is unavailable.
+     * Plays a call recording.
+     * - For WhatsApp VoIP calls (`recordingOrigin == "whatsapp_voip"`) when online with a valid
+     *   `remoteRecordingUrl`, prefers the backend-normalized remote MP3 (falling back seamlessly
+     *   to the local `.m4a` if offline or if remote playback fails).
+     * - For normal SIM calls, checks local file existence first and falls back to remote CRM URL.
      */
     fun playCallRecording(item: CallRecordUiModel): Boolean {
         val localCandidateUri = item.localFilePath?.takeIf { it.isNotBlank() }?.let { path ->
             if (path.startsWith("file://") || path.startsWith("content://")) path else Uri.fromFile(File(path)).toString()
         } ?: item.recordingUri
+        val hasAccessibleLocal = !localCandidateUri.isNullOrBlank() && isLocalAudioAccessible(localCandidateUri)
 
-        if (!localCandidateUri.isNullOrBlank() && isLocalAudioAccessible(localCandidateUri)) {
+        val resolvedRemoteUrl = resolveRemoteRecordingUrl(item, baseUrl)
+            ?.takeIf { it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true) }
+        val isVoipCall = item.recordingOrigin == "whatsapp_voip" ||
+            item.call?.recordingOrigin == "whatsapp_voip"
+
+        if (isVoipCall && !resolvedRemoteUrl.isNullOrBlank() && okHttpClient != null && isNetworkOnline()) {
+            streamRemoteRecordingWithAuth(
+                remoteUrl = resolvedRemoteUrl,
+                cacheKey = item.call?.clientCallId ?: item.id,
+                workspaceId = item.call?.workspaceId,
+                fallbackLocalUri = localCandidateUri.takeIf { hasAccessibleLocal }
+            )
+            return true
+        }
+
+        if (hasAccessibleLocal) {
             return playRecording(localCandidateUri)
         }
 
-        val resolvedRemoteUrl = resolveRemoteRecordingUrl(item, baseUrl)
         if (!resolvedRemoteUrl.isNullOrBlank()) {
             streamRemoteRecordingWithAuth(
                 remoteUrl = resolvedRemoteUrl,
@@ -303,6 +322,18 @@ class CallsViewModel @Inject constructor(
         }
 
         return playRecording(localCandidateUri)
+    }
+
+    private fun isNetworkOnline(): Boolean {
+        return try {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return false
+            val activeNetwork = cm.activeNetwork ?: return false
+            val capabilities = cm.getNetworkCapabilities(activeNetwork) ?: return false
+            capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        } catch (_: Exception) {
+            false
+        }
     }
 
     internal fun isLocalAudioAccessible(uriString: String?): Boolean {
@@ -338,12 +369,30 @@ class CallsViewModel @Inject constructor(
     private fun streamRemoteRecordingWithAuth(
         remoteUrl: String,
         cacheKey: String,
-        workspaceId: String?
+        workspaceId: String?,
+        fallbackLocalUri: String? = null
     ) {
         val client = okHttpClient
         if (client == null) {
-            playRecording(remoteUrl)
+            if (!fallbackLocalUri.isNullOrBlank() && isLocalAudioAccessible(fallbackLocalUri)) {
+                playRecording(fallbackLocalUri)
+            } else {
+                playRecording(remoteUrl)
+            }
             return
+        }
+
+        val fallbackOrToast: suspend (String) -> Unit = { errorMessage ->
+            if (!fallbackLocalUri.isNullOrBlank() && isLocalAudioAccessible(fallbackLocalUri)) {
+                Log.w("CallsViewModel", "Remote VoIP recording unavailable ($errorMessage); falling back to local audio.")
+                withContext(Dispatchers.Main) {
+                    playRecording(fallbackLocalUri)
+                }
+            } else {
+                withContext(Dispatchers.Main) {
+                    android.widget.Toast.makeText(context, errorMessage, android.widget.Toast.LENGTH_SHORT).show()
+                }
+            }
         }
 
         viewModelScope.launch(Dispatchers.IO) {
@@ -381,20 +430,12 @@ class CallsViewModel @Inject constructor(
                     if (!response.isSuccessful) {
                         val code = response.code
                         Log.w("CallsViewModel", "Remote recording download failed: HTTP $code ($remoteUrl)")
-                        withContext(Dispatchers.Main) {
-                            android.widget.Toast.makeText(
-                                context,
-                                "Unable to stream recording from CRM (HTTP $code).",
-                                android.widget.Toast.LENGTH_SHORT
-                            ).show()
-                        }
+                        fallbackOrToast("Unable to stream recording from CRM (HTTP $code).")
                         return@launch
                     }
 
                     val body = response.body ?: run {
-                        withContext(Dispatchers.Main) {
-                            android.widget.Toast.makeText(context, "Recording audio stream was empty.", android.widget.Toast.LENGTH_SHORT).show()
-                        }
+                        fallbackOrToast("Recording audio stream was empty.")
                         return@launch
                     }
 
@@ -418,9 +459,7 @@ class CallsViewModel @Inject constructor(
 
                     if (!tempFile.exists() || tempFile.length() == 0L) {
                         runCatching { tempFile.delete() }
-                        withContext(Dispatchers.Main) {
-                            android.widget.Toast.makeText(context, "Recording audio stream was empty.", android.widget.Toast.LENGTH_SHORT).show()
-                        }
+                        fallbackOrToast("Recording audio stream was empty.")
                         return@launch
                     }
 
@@ -434,13 +473,7 @@ class CallsViewModel @Inject constructor(
                 }
             } catch (e: Exception) {
                 Log.e("CallsViewModel", "Failed streaming remote CRM recording ($remoteUrl): ${e.message}", e)
-                withContext(Dispatchers.Main) {
-                    android.widget.Toast.makeText(
-                        context,
-                        "Unable to load recording from CRM: ${e.message ?: "Network error"}",
-                        android.widget.Toast.LENGTH_SHORT
-                    ).show()
-                }
+                fallbackOrToast("Unable to load recording from CRM: ${e.message ?: "Network error"}")
             }
         }
     }

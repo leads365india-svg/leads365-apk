@@ -312,8 +312,15 @@ class VoipRecordingService : Service() {
                 // Reset baseline maxAmplitude latch right after start
                 runCatching { recorder.maxAmplitude }
                 val redactedFile = com.leads365.apk.core.PrivacyRedactor.redactFilename(outFile.name)
-                Log.i(TAG, "Recording started (source=$audioSource, idx=$idx) → $redactedFile")
-                WhatsAppAccessibilityHelper.appendDiagEvent(this, "Recorder started (source=$audioSource)")
+                val activeMode = runCatching { audioManager?.mode }.getOrNull()
+                Log.i(
+                    TAG,
+                    "Recording started (source=${audioSourceName(audioSource)}/$audioSource, mode=$activeMode, ${AUDIO_SAMPLING_RATE}Hz/${AUDIO_ENCODING_BITRATE}bps) → $redactedFile"
+                )
+                WhatsAppAccessibilityHelper.appendDiagEvent(
+                    this,
+                    "Recorder started (source=${audioSourceName(audioSource)}/$audioSource, mode=$activeMode, ${AUDIO_SAMPLING_RATE}Hz/${AUDIO_ENCODING_BITRATE}bps)"
+                )
                 return idx
             } catch (e: IOException) {
                 lastRecorderError = e
@@ -346,18 +353,32 @@ class VoipRecordingService : Service() {
                 recorder.maxAmplitude
             } catch (e: Exception) {
                 Log.w(TAG, "maxAmplitude check failed for source=$currentSource: ${e.message}")
+                WhatsAppAccessibilityHelper.appendDiagEvent(
+                    this,
+                    "Audio check ${SILENCE_CHECK_DELAY_MS}ms failed (source=${audioSourceName(currentSource)}/$currentSource): ${e.javaClass.simpleName}"
+                )
                 return
             }
 
+            val activeMode = runCatching { audioManager?.mode }.getOrNull()
             Log.i(
                 TAG,
-                "Audio source=$currentSource ${SILENCE_CHECK_DELAY_MS}ms maxAmplitude=$amplitude (idx=$sourceIdx/${AUDIO_SOURCE_PRIORITY.size})"
+                "Audio source=${audioSourceName(currentSource)}/$currentSource mode=$activeMode ${SILENCE_CHECK_DELAY_MS}ms maxAmplitude=$amplitude (idx=$sourceIdx/${AUDIO_SOURCE_PRIORITY.size})"
+            )
+            WhatsAppAccessibilityHelper.appendDiagEvent(
+                this,
+                "Audio check ${SILENCE_CHECK_DELAY_MS}ms (source=${audioSourceName(currentSource)}/$currentSource, mode=$activeMode, maxAmp=$amplitude)"
             )
 
             val nextIdx = nextFallbackSourceIndex(sourceIdx, amplitude) ?: return
+            val fallbackSource = AUDIO_SOURCE_PRIORITY[nextIdx]
             Log.w(
                 TAG,
-                "Source $currentSource returned maxAmplitude=0 after ${SILENCE_CHECK_DELAY_MS}ms; switching to fallback idx=$nextIdx (source=${AUDIO_SOURCE_PRIORITY[nextIdx]})"
+                "Source $currentSource returned maxAmplitude=0 after ${SILENCE_CHECK_DELAY_MS}ms; switching to fallback idx=$nextIdx (source=$fallbackSource)"
+            )
+            WhatsAppAccessibilityHelper.appendDiagEvent(
+                this,
+                "Fallback audio switch: ${audioSourceName(currentSource)}/$currentSource (maxAmp=$amplitude) -> ${audioSourceName(fallbackSource)}/$fallbackSource"
             )
 
             releaseRecorder()
@@ -635,6 +656,13 @@ class VoipRecordingService : Service() {
             MediaRecorder.AudioSource.MIC,
             MediaRecorder.AudioSource.VOICE_COMMUNICATION
         )
+
+        private fun audioSourceName(source: Int): String = when (source) {
+            MediaRecorder.AudioSource.VOICE_RECOGNITION -> "VOICE_RECOGNITION"
+            MediaRecorder.AudioSource.MIC -> "MIC"
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION -> "VOICE_COMMUNICATION"
+            else -> "UNKNOWN"
+        }
 
         @Volatile
         var isRunning: Boolean = false
